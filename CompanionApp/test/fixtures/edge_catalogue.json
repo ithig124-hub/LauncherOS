@@ -1,0 +1,1295 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "generated_at": "2026-12-20T00:00:00Z",
+  "entries": [
+    {
+      "id": "astroos",
+      "name": "AstroOS",
+      "version": "1.2.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/astroos/1.2.0/AstroOS.bin",
+      "artifact_name": "AstroOS.bin",
+      "sha256": "9b8becee141a22ed57e54f822c319d86798edb11289ef4acfe913ee10fa10a94",
+      "size_bytes": 158672,
+      "category": "explore",
+      "description": "Astronomy and sky exploration tools for the watch.",
+      "release_notes": "Adds a brighter star list and faster sky search.",
+      "features": [
+        "Sky and observation tools",
+        "Offline reference data",
+        "Session notes"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "33s89L293gnJ8fZELxtnnxDqr76XEn9wZoEo3wrXAgC/+yiLrE1H4akKCDi5g9InZmC7ntK6n1JA6CxeSyFxDQ==",
+      "download_url": "/v1/download/astroos/1.2.0"
+    },
+    {
+      "id": "bookos",
+      "name": "BookOS",
+      "version": "1.4.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/bookos/1.4.0/BookOS.bin",
+      "artifact_name": "BookOS.bin",
+      "sha256": "b88095beeec5e132dbab92491fcfc7a10325269c6b40d1cfd505c38fc456db65",
+      "size_bytes": 150753,
+      "category": "reading",
+      "description": "A small reader for books you own and keep on the SD card.",
+      "release_notes": "Improves page memory and line spacing on the 2.06-inch screen.",
+      "features": [
+        "Read user-owned books",
+        "Remember the reading position",
+        "Offline library on SD"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "iCwzlc+DvtYtjRG7CSM7R4UMl3jIhxlE8tHRJihXNfCz0aEq/vTCzL8BkMOCUR9abEOjvC44mkJDmp5xdBG/Dw==",
+      "download_url": "/v1/download/bookos/1.4.0"
+    },
+    {
+      "id": "coffeelings",
+      "name": "Coffeelings",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/coffeelings/1.0.0/Coffeelings.bin",
+      "artifact_name": "Coffeelings.bin",
+      "sha256": "cef515b21f26d8110c4d713e72a6d16380334b20cd2b4dcdfa81368373ed1df9",
+      "size_bytes": 190348,
+      "category": "lifestyle",
+      "description": "A light daily mood and habit companion.",
+      "release_notes": "First stable Full Library build.",
+      "features": [
+        "Simple daily counters",
+        "Local reminders",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "2vhg7iaqdQ5wQcjp/+mMw3f0NKQ3iCRQSBb7N98yK8M5MBw33Yk2kiqJ/sr58vVKaabGREF+sBNnzJxD3Zq4Dw==",
+      "download_url": "/v1/download/coffeelings/1.0.0"
+    },
+    {
+      "id": "dualcorese",
+      "name": "DualCoreSE",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/dualcorese/1.0.0/DualCoreSE.bin",
+      "artifact_name": "DualCoreSE.bin",
+      "sha256": "a52635a84643e344cabe39cf3b192f0a76dea1a45a3a2c86fa358062111d4e07",
+      "size_bytes": 182429,
+      "category": "utilities",
+      "description": "System tools and diagnostics for the DualCore V1.",
+      "release_notes": "Adds storage and memory summary cards.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "1kZ6AQqF361ngc+A0PdqouXf7QHMNWKQ7tfgpOG1rHWpEyTVgvhB5lWHKAAOD392WSzD1GTy1oufgZe2oTr9CA==",
+      "download_url": "/v1/download/dualcorese/1.0.0"
+    },
+    {
+      "id": "exploreros",
+      "name": "ExplorerOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/exploreros/1.0.0/ExplorerOS.bin",
+      "artifact_name": "ExplorerOS.bin",
+      "sha256": "7026cb33a61bcf22f7f1c5dbcba2ac01f46e7a52db87f1b3369ed085065f22e3",
+      "size_bytes": 182429,
+      "category": "explore",
+      "description": "Field notes, bearings and short trip logs.",
+      "release_notes": "First stable Full Library build.",
+      "features": [
+        "Sky and observation tools",
+        "Offline reference data",
+        "Session notes"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "ici7gqfPNjsrOnY90HKZpvwclegx133xAMZ+uYzBgNcpYPFpMz5PHw4rAD/15JUPFlt3BOw3yjx2uE8lmpNsBA==",
+      "download_url": "/v1/download/exploreros/1.0.0"
+    },
+    {
+      "id": "fusionos",
+      "name": "FusionOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/fusionos/1.0.0/FusionOS.bin",
+      "artifact_name": "FusionOS.bin",
+      "sha256": "2e5003c2555ea6eade0617a857ba5ce5f20cc9a70154d734f90c9cdd89c59428",
+      "size_bytes": 166591,
+      "category": "utilities",
+      "description": "A compact dashboard for watch tools and widgets.",
+      "release_notes": "Adds a simple status dashboard.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "nDKIj5oDcq4cKAlausXyDgv4cjj3L7yzUEwX6IulVs2QZ2q1ZBJNEc63BbFtdwI+TaCQeWb7RFmTHGmlMfg4CQ==",
+      "download_url": "/v1/download/fusionos/1.0.0"
+    },
+    {
+      "id": "gpsos",
+      "name": "GPSOS",
+      "version": "1.1.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/gpsos/1.1.0/GPSOS.bin",
+      "artifact_name": "GPSOS.bin",
+      "sha256": "59d53d5ecf4fde5e6519a5cb1f9c3ec55adb2730da1b6b86af7a013fc5c1186b",
+      "size_bytes": 142834,
+      "category": "navigation",
+      "description": "Waypoint and route tools for supported GPS modules.",
+      "release_notes": "Improves waypoint import and export.",
+      "features": [
+        "Waypoints and bearings",
+        "Route notes",
+        "Export coordinates"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "+h7w6Ws3F+8Vc9/+ArM0DKFIMMKIcfkWKASNHOqAb9pOUAe5EP8/XoCReRPL7dGvPu/Ue8Mi7426c8VSfS0gBg==",
+      "download_url": "/v1/download/gpsos/1.1.0"
+    },
+    {
+      "id": "gameos",
+      "name": "GameOS",
+      "version": "2.2.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/gameos/2.2.0/GameOS.bin",
+      "artifact_name": "GameOS.bin",
+      "sha256": "0165ab659be61864deaee762e85a9c3b8b2917add6cc5d837a44e61048afbe9f",
+      "size_bytes": 151064,
+      "category": "games",
+      "description": "Offline mini games for short breaks.",
+      "release_notes": "Adds a new card challenge and faster menus.",
+      "features": [
+        "Offline mini games",
+        "Button and touch controls",
+        "No network required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "I+LUP7v7ratfk5BrvnPZ0YlgPVuVko0HFct/IWjKmvY+tK4X4diTAf6JfbuZotP3AgPKAv5hDv/TsFWvmhC8Ag==",
+      "download_url": "/v1/download/gameos/2.2.0"
+    },
+    {
+      "id": "mentalist",
+      "name": "Mentalist",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/mentalist/1.0.0/Mentalist.bin",
+      "artifact_name": "Mentalist.bin",
+      "sha256": "28fca871835efd050ad690e8c9a0e84ba62c9ef9ade73568ce2ed37d13e699f0",
+      "size_bytes": 174510,
+      "category": "lifestyle",
+      "description": "Calm focus timers and simple reflection notes.",
+      "release_notes": "First stable Full Library build.",
+      "features": [
+        "Simple daily counters",
+        "Local reminders",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "KpuYVAXCuRgpH0+VLNMhSWJdyjtjJs++X0iwUB+NfO4g0iVZfNRa+cAAQfkb6gP+ttktzhme4d94GzrYh5u6Bw==",
+      "download_url": "/v1/download/mentalist/1.0.0"
+    },
+    {
+      "id": "noteos",
+      "name": "NoteOS",
+      "version": "2.1.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/noteos/2.1.0/NoteOS.bin",
+      "artifact_name": "NoteOS.bin",
+      "sha256": "6e21e2cce154fe394bf50114cc84015cacd1fa3baf269581472553a6f140aa9a",
+      "size_bytes": 151064,
+      "category": "productivity",
+      "description": "Quick notes that stay on the watch and SD card.",
+      "release_notes": "Improves long-note scrolling and save safety.",
+      "features": [
+        "Quick notes on the watch",
+        "Local storage on SD",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "sdZEBA0fg0/SDJxJq0cgn7DaVRxz8JzfmNYK5+UoyDe4anPCGYLqkMw3hQy9NRAUG7scp/BCa7OX/+tFeDlkCw==",
+      "download_url": "/v1/download/noteos/2.1.0"
+    },
+    {
+      "id": "sportos",
+      "name": "SportOS",
+      "version": "5.4.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/sportos/5.4.0/SportOS.bin",
+      "artifact_name": "SportOS.bin",
+      "sha256": "ff6be30a169c5bd8f61773103718a6b37839be30be8c6541135523810cbdb009",
+      "size_bytes": 159916,
+      "category": "sport",
+      "description": "Run, cycle, lap and interval sessions with local logs.",
+      "release_notes": "Keeps Bluetooth mode and no-login manual save.",
+      "features": [
+        "Run, cycle, HIIT and lap modes",
+        "Local CSV and sync records",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "nWYATPBDUtuV4WOnWWqxH3jf8njgxNI+WvCSRt27UBryV4KFDZ3kGQBT1azatQhlXcQ8ndO+pZ9F8J6W3X4YAQ==",
+      "download_url": "/v1/download/sportos/5.4.0"
+    },
+    {
+      "id": "spotifyos",
+      "name": "SpotifyOS",
+      "version": "2.0.1",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/spotifyos/2.0.1/SpotifyOS.bin",
+      "artifact_name": "SpotifyOS.bin",
+      "sha256": "7b0cf02bcf4a2c6a398b65808b508cbd6ac7061e4a5205398775f01ba4dd966b",
+      "size_bytes": 174821,
+      "category": "media",
+      "description": "Play local audio and playlist metadata from the SD card.",
+      "release_notes": "Improves track list scrolling.",
+      "features": [
+        "Local audio playback",
+        "Playlist metadata",
+        "Works from the SD card"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "QSmbLr7JgoXPuLqNbMNGcbTd5GQJAUEHcNjXavYufLMNN0Mk2LqZdKpa+pe4/HJ4qRpocEmprhBJyZDj5tYlDQ==",
+      "download_url": "/v1/download/spotifyos/2.0.1"
+    },
+    {
+      "id": "tkdos",
+      "name": "TKDOS",
+      "version": "3.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/tkdos/3.0.0/TKDOS.bin",
+      "artifact_name": "TKDOS.bin",
+      "sha256": "557217844a7fe2dd2ec8356c1cf9d8c2a82eb95e6a5137e70a7fa72d901f33fe",
+      "size_bytes": 143456,
+      "category": "fitness",
+      "description": "Taekwondo practice timers, round logs and belt notes.",
+      "release_notes": "Adds a round summary and safer log writes.",
+      "features": [
+        "Training timers",
+        "Lap and round history",
+        "Local training notes"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "A2UpX3t7p6J/4Na/+cqpomHbQ/GRpdt9BpyE7wzmDyNbbdy8Inp8P9G7KaYT2ozZtHVkhwZh8byZlUMVDxRmAA==",
+      "download_url": "/v1/download/tkdos/3.0.0"
+    },
+    {
+      "id": "tacticalos",
+      "name": "TacticalOS",
+      "version": "1.8.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/tacticalos/1.8.0/TacticalOS.bin",
+      "artifact_name": "TacticalOS.bin",
+      "sha256": "f6c40b8b1873b45ab060123e5a353a7ee6c462958b84c6c571127cfcdfa7049a",
+      "size_bytes": 182429,
+      "category": "field",
+      "description": "Field timers, checklists and mission notes.",
+      "release_notes": "Adds a low-light status screen.",
+      "features": [
+        "Field timers and plans",
+        "Compact status screens",
+        "Local logs"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "KXv0nEDxipwQmPTtyGj4cxgmOa+E41LegH9+mOOjEr1Z5aaBH2iHb52sLnFayQ2QzWnegPd0JGEU2CFSJ656Bg==",
+      "download_url": "/v1/download/tacticalos/1.8.0"
+    },
+    {
+      "id": "ultraos",
+      "name": "UltraOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/ultraos/1.0.0/UltraOS.bin",
+      "artifact_name": "UltraOS.bin",
+      "sha256": "50980eb584c4638302b9e552b84dba19165a2e7628b7352614b752d3adb282ea",
+      "size_bytes": 158672,
+      "category": "utilities",
+      "description": "A lightweight power and display toolkit.",
+      "release_notes": "First stable Full Library build.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "+q2KmFMnew4iBHwdrn8//NHB5Rt8XN++E0z6rDVvznFkcPrmqJ7oyRV2XJPcMJ01WVVH8kmScMMYVVp9MCZJCA==",
+      "download_url": "/v1/download/ultraos/1.0.0"
+    },
+    {
+      "id": "voyageros",
+      "name": "VoyagerOS",
+      "version": "1.2.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/voyageros/1.2.0/VoyagerOS.bin",
+      "artifact_name": "VoyagerOS.bin",
+      "sha256": "913598590efd659a6fb9b0d2648c00ea9b1eb7d4a50f26296af6e5ea8a7a835f",
+      "size_bytes": 174510,
+      "category": "explore",
+      "description": "Route notes, trip counters and travel logs.",
+      "release_notes": "Improves trip log export.",
+      "features": [
+        "Sky and observation tools",
+        "Offline reference data",
+        "Session notes"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "gJozviU4opsAIG58sMMr1VoGcQ8DWTR2uuA+cUDO8ELmdp0R36GxmzATX9tiyTsYSajDVezmZZIs9Om3C2YNAA==",
+      "download_url": "/v1/download/voyageros/1.2.0"
+    },
+    {
+      "id": "waypointos",
+      "name": "WaypointOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/waypointos/1.0.0/WaypointOS.bin",
+      "artifact_name": "WaypointOS.bin",
+      "sha256": "395225b0f362ec387e4bacde414cbb10abfa5f0cc4159cc0844ef69a7eed1d6f",
+      "size_bytes": 182429,
+      "category": "navigation",
+      "description": "Save and review waypoints on the watch.",
+      "release_notes": "First stable Full Library build.",
+      "features": [
+        "Waypoints and bearings",
+        "Route notes",
+        "Export coordinates"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": true,
+      "signature": "PNNI3lXl/sxO25ntZtQ32Hf7N7BrprcOb0GrJGsGt+QYuOm7YglMzTu/KRqC3NWxFVzNxbN3FDeMWvSRHJnsBQ==",
+      "download_url": "/v1/download/waypointos/1.0.0"
+    },
+    {
+      "id": "aichatos",
+      "name": "AIChatOS",
+      "version": "1.2.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/aichatos/1.2.0/AIChatOS.bin",
+      "artifact_name": "AIChatOS.bin",
+      "sha256": "0906113a97a47799914f8575e95f80036d56f0bf6d43d8a4aa345b6e9ffb27d0",
+      "size_bytes": 166591,
+      "category": "utilities",
+      "description": "A small local assistant interface for supported builds.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "t57cCVztWXoP+YOGt02/2xxwWGwjTcyc3UdSWvIRag2L//xrNRuBgXUFUm/q//i7hDQ83NbMV/tF39qIvSLjBw==",
+      "download_url": "/v1/download/aichatos/1.2.0"
+    },
+    {
+      "id": "ambientos",
+      "name": "AmbientOS",
+      "version": "1.1.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/ambientos/1.1.0/AmbientOS.bin",
+      "artifact_name": "AmbientOS.bin",
+      "sha256": "4e552e1b8e3742d8ba3c9be9f39a0bcc8fca0f22776066747a86a171007ca1cc",
+      "size_bytes": 174510,
+      "category": "lifestyle",
+      "description": "Ambient displays, calm timers and quiet watch faces.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Simple daily counters",
+        "Local reminders",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "F8LjUWJEgOgDXiLUMOXWSIWIY05VVVqCDNnz3l97T81OLZXS7xxorLR9ZA5M6KSHjeQyoMtoJeTjccroOL2wBA==",
+      "download_url": "/v1/download/ambientos/1.1.0"
+    },
+    {
+      "id": "batteryos",
+      "name": "BatteryOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/batteryos/1.0.0/BatteryOS.bin",
+      "artifact_name": "BatteryOS.bin",
+      "sha256": "59ca13001ca65722267e8b82c6b9a8956cc2164ada375a42525a83754ce2dfcd",
+      "size_bytes": 174510,
+      "category": "utilities",
+      "description": "Battery, power and charging details for the watch.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "fGt1EDQJITDCDxuoWrMqIy+OY5F0Q9m/wyV5ToJjfFhrgRnJqLOzz1THb6ya5NWVSL5NP6WYgG+/kuEthIeVAw==",
+      "download_url": "/v1/download/batteryos/1.0.0"
+    },
+    {
+      "id": "devos",
+      "name": "DevOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/devos/1.0.0/DevOS.bin",
+      "artifact_name": "DevOS.bin",
+      "sha256": "0b6efbed525f1abd25e08903e519bb715ce986f9807a53912d0ea97f4318ba38",
+      "size_bytes": 142834,
+      "category": "utilities",
+      "description": "Small developer tools and local diagnostics.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "gViHw77lY+O0VMjqyc2WRS/tQSiK5ZjX8R17YkY59aifIRNudm1j2GycDHlYIfFm3cCbPnWWFd4M9uDaVRqdBg==",
+      "download_url": "/v1/download/devos/1.0.0"
+    },
+    {
+      "id": "hackos",
+      "name": "HackOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/hackos/1.0.0/HackOS.bin",
+      "artifact_name": "HackOS.bin",
+      "sha256": "9dc8522795722530f079261c14fee4f820d2a05eb0aebf2cfdd8c278637d6861",
+      "size_bytes": 150753,
+      "category": "utilities",
+      "description": "A compact toolkit for experiments on the watch.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "APTK/fZSlVnn5xilOItMfi1Xs/R0qqEN6zVhBb9c/3Mvce9HJOfYAaPVGZzruH5f7aeq91GZyEcDdukPOvz4BQ==",
+      "download_url": "/v1/download/hackos/1.0.0"
+    },
+    {
+      "id": "linkos",
+      "name": "LinkOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/linkos/1.0.0/LinkOS.bin",
+      "artifact_name": "LinkOS.bin",
+      "sha256": "54d535ad092580a167db53c3200e195f0361284f693c49278b4e248e9f155c7b",
+      "size_bytes": 150753,
+      "category": "utilities",
+      "description": "A simple link status and connection screen.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "jQaAl82V7HTQKwuUKmDGlojW27BQMb5QGsttIpBOBIh02TE6yHlJciOekzVTO/BvUvWwAE5W3EWqNW4SC5oDBA==",
+      "download_url": "/v1/download/linkos/1.0.0"
+    },
+    {
+      "id": "mapos",
+      "name": "MapOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/mapos/1.0.0/MapOS.bin",
+      "artifact_name": "MapOS.bin",
+      "sha256": "89af1e6290509a1d7a5c06e901e3af08055761a6a68b62a9aaaa37c209483cc5",
+      "size_bytes": 142834,
+      "category": "navigation",
+      "description": "Offline map tiles and simple route views.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Waypoints and bearings",
+        "Route notes",
+        "Export coordinates"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "KO5c2h/8Csc1fCWs+igy+eYgvJGRWD0WdGtCFEC1n1znSEU0DTM9MSKSN2CIS6Lj8xT3BdvXZzfBve/6OD6kAg==",
+      "download_url": "/v1/download/mapos/1.0.0"
+    },
+    {
+      "id": "mediaos",
+      "name": "MediaOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/mediaos/1.0.0/MediaOS.bin",
+      "artifact_name": "MediaOS.bin",
+      "sha256": "a39ecf3cf0e061aade8abf1003eb6b6d903f65fed531416f43a68115c395ff68",
+      "size_bytes": 158672,
+      "category": "media",
+      "description": "Local media playback and playlist browsing.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Local audio playback",
+        "Playlist metadata",
+        "Works from the SD card"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "TzzVz7ZVMcJkzbCykw9ID3FP1pa+M4R8F5LCgJOt8Q/3mWQbPqFslanbEuSztxei6Xg/mOSrxy5kMS9QP+7ABQ==",
+      "download_url": "/v1/download/mediaos/1.0.0"
+    },
+    {
+      "id": "minimalos",
+      "name": "MinimalOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/minimalos/1.0.0/MinimalOS.bin",
+      "artifact_name": "MinimalOS.bin",
+      "sha256": "52c4e9b1ac1d4f39f85be90706548e289f9ffd98cac498f4c2ff5f4e9b5fc665",
+      "size_bytes": 174510,
+      "category": "utilities",
+      "description": "A quiet minimal interface for basic watch tasks.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "7rR+zoUsheSUo8AFNbWG01NAu3Pfhh+Jq0FbLCArajUavcd1kmm6IgaxfYkuILMSevTPiqEJSgVhFk4/5+ydAQ==",
+      "download_url": "/v1/download/minimalos/1.0.0"
+    },
+    {
+      "id": "navos",
+      "name": "NavOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/navos/1.0.0/NavOS.bin",
+      "artifact_name": "NavOS.bin",
+      "sha256": "e98df65e967e6f6f3f137e872ef5a09f2a3538128e83c168dcbcfc118dfdd136",
+      "size_bytes": 142834,
+      "category": "navigation",
+      "description": "Compass, bearing and route helpers.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Waypoints and bearings",
+        "Route notes",
+        "Export coordinates"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "PfclJhMZiXe6LTLWm7W2hb4mKM+1+AKobHrPY0IMpZfVBhYNlIq1oh3hYlNlJRvci80COPKeH/HAAWFjwkfDAg==",
+      "download_url": "/v1/download/navos/1.0.0"
+    },
+    {
+      "id": "nocturneos",
+      "name": "NocturneOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/nocturneos/1.0.0/NocturneOS.bin",
+      "artifact_name": "NocturneOS.bin",
+      "sha256": "3ea5fcb9fa54961b6d300abab5d8ec85b51cf49d2dc0872fe47d875187203d3e",
+      "size_bytes": 182429,
+      "category": "lifestyle",
+      "description": "Night-friendly displays and sleep notes.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Simple daily counters",
+        "Local reminders",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "XTkMs61AT42N7il4qJfE16EphvHWxUQYbvSnDjmplL+6c5fwZwr4L0CevWxp5cvhTMmEvOTSsVKP07zi+efvBA==",
+      "download_url": "/v1/download/nocturneos/1.0.0"
+    },
+    {
+      "id": "pomoos",
+      "name": "PomoOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/pomoos/1.0.0/PomoOS.bin",
+      "artifact_name": "PomoOS.bin",
+      "sha256": "3344da6ebabe5dac5e6627c61c8c84779192531beaaab135638d844cdb11bba9",
+      "size_bytes": 150753,
+      "category": "productivity",
+      "description": "A focused Pomodoro timer with local history.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Quick notes on the watch",
+        "Local storage on SD",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "Pl5Ih0jfBjnOT8Z81Ltg+lg9Xhvr9eeo/WL31boBBmFc6M+CEHEr9NZJWUf+Hv59yRNQnzG5QmyOdYKp1HmjCg==",
+      "download_url": "/v1/download/pomoos/1.0.0"
+    },
+    {
+      "id": "signalos",
+      "name": "SignalOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/signalos/1.0.0/SignalOS.bin",
+      "artifact_name": "SignalOS.bin",
+      "sha256": "ebb0784f35214a342320742e04423678e4f82ee7f639c4a958ed7ecac36bed9b",
+      "size_bytes": 166591,
+      "category": "utilities",
+      "description": "Connection and signal status tools.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "1rlILkQWnrDuRCAe7FM+6cbGogTdUssaLRC1qP9RNUp/j5T1NEJTWM3q+6BoJVPFAK7pqSPiMOIYFzT/Ooz8DA==",
+      "download_url": "/v1/download/signalos/1.0.0"
+    },
+    {
+      "id": "studyos",
+      "name": "StudyOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/studyos/1.0.0/StudyOS.bin",
+      "artifact_name": "StudyOS.bin",
+      "sha256": "b2658777fc183f831dc85fc37ef8dda95d1f449cd8985de2d245a0a700db31fc",
+      "size_bytes": 158672,
+      "category": "productivity",
+      "description": "Study timers, checklists and local notes.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Quick notes on the watch",
+        "Local storage on SD",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "/wkaqN/ZDiAXWvLURSxtZgRJpUnns9L+UVdMy8M4SSatzBV6YOq60T9R+6ryUl+/j9yqL85sLKeoFt+4zwaJCQ==",
+      "download_url": "/v1/download/studyos/1.0.0"
+    },
+    {
+      "id": "textos",
+      "name": "TextOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/textos/1.0.0/TextOS.bin",
+      "artifact_name": "TextOS.bin",
+      "sha256": "44427ec64422a970db6243040a13b881b7086e3871ee55629853bc2cc65191e0",
+      "size_bytes": 150753,
+      "category": "productivity",
+      "description": "Plain text notes and quick reading.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Quick notes on the watch",
+        "Local storage on SD",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "tsEJCgfSy+J00pAFwjT1FSgCBqp/cLBmVbsM9L7vvcOy/6FX33mIPThvuSL8WvXmoFmJpV3jF1yJzG4ozRldCw==",
+      "download_url": "/v1/download/textos/1.0.0"
+    },
+    {
+      "id": "vaultos",
+      "name": "VaultOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/vaultos/1.0.0/VaultOS.bin",
+      "artifact_name": "VaultOS.bin",
+      "sha256": "9b9c95f3f1ec63b2814d2f3cf90065940a10b680e17dd8a4dc4a2ad2ece4654d",
+      "size_bytes": 158672,
+      "category": "utilities",
+      "description": "Local private notes kept on the SD card.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "Ul0ho7i5FUgE57jKErW6nT3MjH/5L+jS0D/DbBlrjTCHaSivGqrPyPCL6xzAhEdbUZNl0ZeAiXFkm8gDd3YDAw==",
+      "download_url": "/v1/download/vaultos/1.0.0"
+    },
+    {
+      "id": "weatheros",
+      "name": "WeatherOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/weatheros/1.0.0/WeatherOS.bin",
+      "artifact_name": "WeatherOS.bin",
+      "sha256": "81a43236f200fa2502682b7b90239e02878a72078db4e1f4bb55c5aebe792414",
+      "size_bytes": 174510,
+      "category": "lifestyle",
+      "description": "Weather notes and offline forecast helpers.",
+      "release_notes": "Optional stable build from the repository release set.",
+      "features": [
+        "Simple daily counters",
+        "Local reminders",
+        "No account required"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "LauncherOS 2.0 or newer",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "Ktzyp3BAgMd9+P7KqpxXM3Qd7VXP7N+VEAsx6+dGgy3/bn3ojaOcOTJlqUkhl/ZmcJEQbvfuk+uTha+GMlHQBw==",
+      "download_url": "/v1/download/weatheros/1.0.0"
+    },
+    {
+      "id": "nexusexperimental",
+      "name": "NexusOS",
+      "version": "0.1.0",
+      "channel": "experimental",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/nexusexperimental/0.1.0/NexusOS.bin",
+      "artifact_name": "NexusOS.bin",
+      "sha256": "f0fa5ebb711d2db9cedd6c030f6747b3c2fcb38c6292a129aeef746f03012171",
+      "size_bytes": 97551,
+      "category": "utilities",
+      "description": "Experimental build. Must never be shown.",
+      "release_notes": "Maintenance update and small reliability fixes.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "7RoZSyCa+wEGOZXwk/tYnBzOAzcTFSIzqKnVnyzrY6lIQH4ITJ3e/7wNHUEEeUOtTzekRUtOeWS06dVyGYfjDQ==",
+      "download_url": "/v1/download/nexusexperimental/0.1.0"
+    },
+    {
+      "id": "internalbuild",
+      "name": "InternalOS",
+      "version": "0.9.0",
+      "channel": "stable",
+      "published": false,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/internalbuild/0.9.0/InternalOS.bin",
+      "artifact_name": "InternalOS.bin",
+      "sha256": "dbe89b5e079de8885da114389cf6d4119b3df2ed533a098322f35bde34524a01",
+      "size_bytes": 205875,
+      "category": "utilities",
+      "description": "Unpublished build. Must never be shown.",
+      "release_notes": "Maintenance update and small reliability fixes.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "sxCgMSUm20Zo1uk8L5Vh6yZsVSswgl5Hc/euvWyhTw7dULOa8MP4SVjkIk1XDNeLgOs/AUsLKbWBrvwLEy2bCQ==",
+      "download_url": "/v1/download/internalbuild/0.9.0"
+    },
+    {
+      "id": "futureos",
+      "name": "FutureOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v2"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/futureos/1.0.0/FutureOS.bin",
+      "artifact_name": "FutureOS.bin",
+      "sha256": "cf7eeaa3808eebb59f2b7c817beea453a16d7ababa1646ff98714ea058790a79",
+      "size_bytes": 166591,
+      "category": "utilities",
+      "description": "Build for another device profile.",
+      "release_notes": "Maintenance update and small reliability fixes.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "Pj0CvRie2wEW7dA8MK03R1TXLdPMNfnKoFrBPJXkigMBoM0kgx0hprOYh0VCrrz1KZclOAlophMqWVLOeSjtBA==",
+      "download_url": "/v1/download/futureos/1.0.0"
+    },
+    {
+      "id": "unsignedos",
+      "name": "UnsignedOS",
+      "version": "1.0.0",
+      "channel": "stable",
+      "published": true,
+      "device_profiles": [
+        "dc-v1"
+      ],
+      "min_launcher": "2.0.0",
+      "artifact": "Full Library/unsignedos/1.0.0/UnsignedOS.bin",
+      "artifact_name": "UnsignedOS.bin",
+      "sha256": "6343b4a018c5f5fe537aaddc9b3ea048ca87c31f24b0eb7410651da453b640f9",
+      "size_bytes": 182429,
+      "category": "utilities",
+      "description": "Build with a broken signature. Must never be shown.",
+      "release_notes": "Maintenance update and small reliability fixes.",
+      "features": [
+        "Small watch utilities",
+        "Local settings",
+        "Works without a phone"
+      ],
+      "requirements": [
+        "DualCore V1",
+        "Free space on the watch SD card"
+      ],
+      "permissions": [
+        "Storage"
+      ],
+      "bundled_in_v2": false,
+      "signature": "AAAA",
+      "download_url": "/v1/download/unsignedos/1.0.0"
+    }
+  ]
+}

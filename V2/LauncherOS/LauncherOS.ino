@@ -291,6 +291,7 @@
 #include <Arduino.h>
 #include <FS.h>
 #include <SD_MMC.h>
+#include "DualCoreMapping.h"
 #include <Wire.h>
 #include <WiFi.h>
 #include <Preferences.h>
@@ -3065,6 +3066,43 @@ static void add_section_header(lv_obj_t *parent, const char *text, uint32_t colo
     lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
 }
 
+// Pending DualCore Connect request tile. A queued item has no local file yet;
+// a failed item needs the phone. Downloaded items are committed to /WATCH/bin
+// before scan_apps(), so they appear as normal app tiles.
+static void add_pending_tile(lv_obj_t *parent, const DualCoreMapping::PendingEntry &p) {
+    lv_obj_t *pill = lv_obj_create(parent);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_size(pill, LV_PCT(100), APP_PILL_HEIGHT);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(0x0B1424), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(pill, APP_PILL_RADIUS, 0);
+    lv_obj_set_style_pad_left(pill, 14, 0);
+    lv_obj_set_style_pad_right(pill, 14, 0);
+    lv_obj_set_style_border_color(pill, lv_color_hex(0x60A5FA), 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *name = lv_label_create(pill);
+    lv_label_set_text(name, p.name.length() ? p.name.c_str() : p.os_id.c_str());
+    lv_obj_set_style_text_color(name, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(name, &lv_font_montserrat_16, 0);
+    lv_obj_set_width(name, 170);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
+
+    const char *sub = (p.state == "queued") ? "waiting for file"
+                    : (p.state == "failed") ? "check Connect"
+                    : p.state.c_str();
+    lv_obj_t *state = lv_label_create(pill);
+    lv_label_set_text(state, sub);
+    lv_obj_set_style_text_color(state, lv_color_hex(p.state == "failed" ? 0xFF8080 : 0x60A5FA), 0);
+    lv_obj_set_style_text_font(state, &lv_font_montserrat_12, 0);
+    lv_obj_set_width(state, 150);
+    lv_label_set_long_mode(state, LV_LABEL_LONG_DOT);
+    lv_obj_align(state, LV_ALIGN_RIGHT_MID, 0, 0);
+}
+
 static void populate_app_list() {
     if (!g_list_widget) return;
     // The only scan used to be the one during the splash, so a card pushed in
@@ -3074,7 +3112,8 @@ static void populate_app_list() {
     if (!g_app_count && g_sd_ok) scan_apps();
     lv_obj_clean(g_list_widget);
 
-    if (!g_app_count) {
+    const int pendingN = DualCoreMapping::pendingCount();
+    if (!g_app_count && pendingN == 0) {
         // Empty-state: centred icon + helpful two-line hint.
         lv_obj_t *wrap = lv_obj_create(g_list_widget);
         lv_obj_remove_style_all(wrap);
@@ -3101,6 +3140,17 @@ static void populate_app_list() {
         lv_obj_align(t2, LV_ALIGN_CENTER, 0, 60);
         return;
     }
+
+    // ---- DualCore Connect handoff: queued / failed requests ----------------
+    if (pendingN > 0) {
+        add_section_header(g_list_widget, "FROM CONNECT", 0x60A5FA);
+        for (int i = 0; i < pendingN; i++) {
+            const DualCoreMapping::PendingEntry *p = DualCoreMapping::pendingAt(i);
+            if (p) add_pending_tile(g_list_widget, *p);
+        }
+        if (g_app_count > 0) add_grid_divider(g_list_widget);
+    }
+    if (!g_app_count) return;
 
     // ---- Favourites first (unchanged) --------------------------------------
     bool any_favs = false;
@@ -3209,6 +3259,11 @@ static void build_screen_apps() {
     lv_obj_t *h2 = lv_label_create(s);
     {
         String rl = recent_line();
+        String st = DualCoreMapping::statusLine();
+        if (st.length()) {
+            if (rl.length()) rl += "  ·  " + st;
+            else rl = st + "  ·  /WATCH/bin";
+        }
         lv_label_set_text(h2, rl.length() ? rl.c_str() : "/WATCH/bin  ·  long-press to star");
     }
     lv_obj_set_style_text_color(h2, lv_color_hex(0x8A8A8A), 0);
@@ -5776,6 +5831,7 @@ static void cards_resync_sd_cb(lv_event_t *) {
     delay(120);
     g_sd_ok = sd_mount();
     if (g_sd_ok) {
+        DualCoreMapping::begin();
         scan_apps();
         load_categories_txt();
         scan_photos();
@@ -12656,6 +12712,7 @@ void setup() {
         }
         splash_progress(74, "voice model");
         sd_provision_model();                     // runs only when 0x910000 is blank
+        splash_progress(80, "connect installs");  DualCoreMapping::begin();
         splash_progress(82, "scanning apps");    scan_apps();
         splash_progress(88, "categories");       load_categories_txt();
         splash_progress(92, "scanning photos");  scan_photos();
