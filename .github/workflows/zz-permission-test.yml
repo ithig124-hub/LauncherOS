@@ -1,3 +1,0 @@
-name: permission test
-on:
-  workflow_dispatch:
