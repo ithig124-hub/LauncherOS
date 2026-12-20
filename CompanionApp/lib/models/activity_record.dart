@@ -190,6 +190,129 @@ class SportSession {
   }
 }
 
+/// One SportOS daily stats log. The watch writes one log per local day and
+/// can deliver it through SportOS or through LauncherOS. `logId` is stable,
+/// so the same log can arrive twice without creating a duplicate.
+class DailyStatsLog {
+  DailyStatsLog({
+    required this.schemaVersion,
+    required this.logId,
+    required this.deviceId,
+    required this.source,
+    required this.day,
+    required this.updatedAt,
+    required this.steps,
+    required this.stepGoal,
+    this.weekDistanceKm,
+    this.weekGoalKm,
+    this.xp = 0,
+    this.level = 1,
+    this.streak = 0,
+  });
+
+  final int schemaVersion;
+  final String logId;
+  final String deviceId;
+  final String source;
+  final String day;
+  final DateTime updatedAt;
+  final int steps;
+  final int stepGoal;
+  final double? weekDistanceKm;
+  final int? weekGoalKm;
+  final int xp;
+  final int level;
+  final int streak;
+
+  static final RegExp _dayPattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+
+  DailyStatsLog copyWith({String? deviceId}) => DailyStatsLog(
+        schemaVersion: schemaVersion,
+        logId: logId,
+        deviceId: deviceId ?? this.deviceId,
+        source: source,
+        day: day,
+        updatedAt: updatedAt,
+        steps: steps,
+        stepGoal: stepGoal,
+        weekDistanceKm: weekDistanceKm,
+        weekGoalKm: weekGoalKm,
+        xp: xp,
+        level: level,
+        streak: streak,
+      );
+
+  Map<String, Object?> toJson() => {
+        'schema_version': schemaVersion,
+        'log_id': logId,
+        'device_id': deviceId,
+        'source': source,
+        'day': day,
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+        'steps': steps,
+        'step_goal': stepGoal,
+        'week_distance_km': weekDistanceKm,
+        'week_goal_km': weekGoalKm,
+        'xp': xp,
+        'level': level,
+        'streak': streak,
+      };
+
+  factory DailyStatsLog.fromJson(
+    Map<String, Object?> json, {
+    String deviceIdFallback = 'dc-v1',
+  }) {
+    final schema = (json['schema_version'] as num?)?.toInt();
+    if (schema != 1) {
+      throw const FormatException('Unsupported daily stats schema.');
+    }
+    final logId = (json['log_id'] ?? '').toString().trim();
+    if (logId.isEmpty || logId.length > 64) {
+      throw const FormatException('Daily stats log_id is missing.');
+    }
+    final source = (json['source'] ?? 'sportos').toString().trim();
+    if (source.isEmpty) {
+      throw const FormatException('Daily stats source is missing.');
+    }
+    final day = (json['day'] ?? '').toString();
+    if (!_dayPattern.hasMatch(day)) {
+      throw const FormatException('Daily stats day must be YYYY-MM-DD.');
+    }
+    final updatedRaw = (json['updated_at'] ?? '').toString();
+    final updatedAt = DateTime.tryParse(updatedRaw);
+    if (updatedAt == null) {
+      throw const FormatException('Daily stats updated_at is invalid.');
+    }
+    final steps = (json['steps'] as num?)?.toInt();
+    if (steps == null || steps < 0) {
+      throw const FormatException('Daily stats steps are invalid.');
+    }
+    final stepGoal = (json['step_goal'] as num?)?.toInt() ?? 0;
+    if (stepGoal < 0) {
+      throw const FormatException('Daily stats step_goal is invalid.');
+    }
+    final weekDistance = (json['week_distance_km'] as num?)?.toDouble();
+    if (weekDistance != null && (!weekDistance.isFinite || weekDistance < 0)) {
+      throw const FormatException('Daily stats week_distance_km is invalid.');
+    }
+    return DailyStatsLog(
+      schemaVersion: schema!,
+      logId: logId,
+      deviceId: (json['device_id'] ?? deviceIdFallback).toString(),
+      source: source,
+      day: day,
+      updatedAt: updatedAt.toUtc(),
+      steps: steps,
+      stepGoal: stepGoal,
+      weekDistanceKm: weekDistance,
+      weekGoalKm: (json['week_goal_km'] as num?)?.toInt(),
+      xp: (json['xp'] as num?)?.toInt() ?? 0,
+      level: (json['level'] as num?)?.toInt() ?? 1,
+      streak: (json['streak'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 const Set<String> protectedOsIds = {
   'launcheros',
   'launcher',

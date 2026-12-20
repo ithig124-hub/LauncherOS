@@ -45,7 +45,16 @@ flutter test
 
 The tests cover catalogue signature/filtering, offline cache fallback, the full
 install pipeline, bad-hash rejection, protected systems, SQLite activity
-records with Strava upload states, and the five-destination app shell.
+records with Strava upload states, SportOS daily stats deduplication, and the
+five-destination app shell.
+
+## SportOS daily stats
+
+SportOS writes one JSON stats log per local day to
+`/WATCH/Sync/sportos/sportos-YYYY-MM-DD.json` and a copy to
+`/WATCH/Sync/outbox/`. LauncherOS can refresh that outbox copy on boot. The app
+accepts the same log more than once and stores it once by `log_id`. The watch
+CSV files in `/WATCH/workouts/` are unchanged. The contract has the schema.
 
 ## Phase 3 boundary
 

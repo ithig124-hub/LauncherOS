@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import '../models/activity_record.dart';
 import '../models/catalog_entry.dart';
 import '../models/device_models.dart';
 
@@ -9,6 +10,10 @@ abstract class DeviceTransport {
   Future<WatchCapabilities> getCapabilities();
   Future<List<InstalledOs>> getInventory();
   Future<List<PendingInstall>> getPendingInstalls();
+
+  /// Reads SportOS daily stats logs from /WATCH/Sync/outbox. The same log may
+  /// be returned more than once; the app deduplicates by log_id.
+  Future<List<DailyStatsLog>> getDailyStatsLogs();
 
   /// Stage one downloaded package on the watch. When LauncherOS is present the
   /// implementation also writes the request to /WATCH/DualCore/pending.json.

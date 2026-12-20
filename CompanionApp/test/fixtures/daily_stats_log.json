@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "log_id": "sportos-2026-12-20",
+  "device_id": "dc-v1",
+  "source": "sportos",
+  "day": "2026-12-20",
+  "updated_at": "2026-12-20T18:22:00Z",
+  "steps": 4321,
+  "step_goal": 8000,
+  "week_distance_km": 12.5,
+  "week_goal_km": 20,
+  "xp": 140,
+  "level": 2,
+  "streak": 3
+}

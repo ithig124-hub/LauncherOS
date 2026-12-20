@@ -17,6 +17,7 @@ class ActivityScreen extends StatelessWidget {
         final theme = Theme.of(context);
         final spec = AppThemes.byId(state.themeId);
         final sessions = state.sessions;
+        final logs = state.dailyLogs;
         final totalSeconds =
             sessions.fold<int>(0, (sum, s) => sum + s.durationSeconds);
         final measuredDistance = sessions
@@ -29,9 +30,31 @@ class ActivityScreen extends StatelessWidget {
           children: [
             PageHeading(
               title: 'Activity',
-              subtitle: 'SportOS sessions and local records',
+              subtitle: 'SportOS daily logs, sessions and local records',
               trailing: StatusPill(label: 'Local data', color: spec.accent),
             ),
+            if (logs.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 6),
+                child: Text(
+                  'SPORTOS DAILY STATS',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1.2,
+                    color: theme.colorScheme.onSurface.withOpacity(0.58),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Column(
+                  children: logs
+                      .map((log) => _DailyLogCard(state: state, log: log))
+                      .toList(growable: false),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
             if (sessions.isEmpty)
               const SizedBox(
                 height: 430,
@@ -136,6 +159,84 @@ class _SummaryCard extends StatelessWidget {
           Text(value,
               style: theme.textTheme.titleLarge
                   ?.copyWith(fontWeight: FontWeight.w900)),
+        ],
+      ),
+    );
+  }
+}
+
+class _DailyLogCard extends StatelessWidget {
+  const _DailyLogCard({required this.state, required this.log});
+  final AppState state;
+  final DailyStatsLog log;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final spec = AppThemes.byId(state.themeId);
+    final progress = log.stepGoal > 0
+        ? (log.steps / log.stepGoal).clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    return SectionCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  color: spec.accent.withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                child: Icon(Icons.directions_walk_rounded, color: spec.accent),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      log.day,
+                      style: theme.textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.w900),
+                    ),
+                    Text(
+                      '${log.steps}${log.stepGoal > 0 ? ' / ${log.stepGoal}' : ''} steps',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurface.withOpacity(0.66),
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              StatusPill(
+                label: log.source == 'sportos' ? 'SportOS' : log.source,
+                color: spec.success,
+              ),
+            ],
+          ),
+          if (log.stepGoal > 0) ...[
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(99),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 5,
+                backgroundColor: spec.surfaceAlt,
+                color: spec.accent,
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Text(
+            'Saved ${formatDateTime(log.updatedAt.toLocal())} · one log per day · repeats merge',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: theme.colorScheme.onSurface.withOpacity(0.55),
+            ),
+          ),
         ],
       ),
     );

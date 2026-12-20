@@ -29,6 +29,7 @@ class SimulatedWatchTransport implements DeviceTransport {
   final Map<String, int> _installedSizes = {};
   final List<PendingInstall> _pending = [];
   final Map<String, Uint8List> _staged = {};
+  final Map<String, DailyStatsLog> _statsLogs = {};
 
   void _seed() {
     final bundled = <String, List<Object>>{
@@ -108,6 +109,19 @@ class SimulatedWatchTransport implements DeviceTransport {
   @override
   Future<List<PendingInstall>> getPendingInstalls() async {
     return List<PendingInstall>.unmodifiable(_pending);
+  }
+
+  @override
+  Future<List<DailyStatsLog>> getDailyStatsLogs() async {
+    final out = _statsLogs.values.toList()
+      ..sort((a, b) => b.day.compareTo(a.day));
+    return List<DailyStatsLog>.unmodifiable(out);
+  }
+
+  /// Test helper: simulates the app reading one outbox log. The same log can
+  /// be delivered again without making a duplicate.
+  void receiveDailyStatsLogForTest(DailyStatsLog log) {
+    _statsLogs[log.logId] = log;
   }
 
   @override

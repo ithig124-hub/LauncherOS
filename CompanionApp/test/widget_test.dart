@@ -10,6 +10,7 @@ import 'package:dualcore_connect/data/catalogue_repository.dart';
 import 'package:dualcore_connect/data/install_service.dart';
 import 'package:dualcore_connect/data/local_database.dart';
 import 'package:dualcore_connect/data/simulated_watch_transport.dart';
+import 'package:dualcore_connect/models/activity_record.dart';
 
 import 'test_helpers.dart';
 
@@ -47,6 +48,19 @@ void main() {
       installs: installs,
     );
     await state.init();
+    transport.receiveDailyStatsLogForTest(
+      DailyStatsLog(
+        schemaVersion: 1,
+        logId: 'sportos-2026-12-20',
+        deviceId: 'dc-v1',
+        source: 'sportos',
+        day: '2026-12-20',
+        updatedAt: DateTime.utc(2026, 12, 20, 18, 22),
+        steps: 4321,
+        stepGoal: 8000,
+      ),
+    );
+    await state.syncWatchLogs();
 
     await tester.pumpWidget(CompanionApp(state: state));
     await tester.pumpAndSettle();
@@ -71,6 +85,8 @@ void main() {
 
     await tester.tap(find.text('Activity').last);
     await tester.pumpAndSettle();
+    expect(find.text('SPORTOS DAILY STATS'), findsOneWidget);
+    expect(find.text('4321 / 8000 steps'), findsOneWidget);
     expect(find.text('No SportOS sessions yet'), findsOneWidget);
   });
 }

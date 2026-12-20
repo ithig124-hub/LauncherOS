@@ -93,6 +93,8 @@ enum PlusPage : uint8_t;
 static void evaluate_achievements_after_session(int sec);
 static void unlock_ach(int id);
 static void daily_rollover_tick();
+static void daily_stats_open();
+static void daily_stats_save();
 static void show_ach_toast(int id);
 static void workout_engine_tick();
 static void workout_ui_detach();
@@ -370,6 +372,7 @@ static void time_restore_from_nvs() {
 }
 // ===== END SHARED TIME BLOCK v2 =============================================
 static void return_to_launcher(){
+    daily_stats_save();             // close today's stats log before leaving
     time_publish("exit", false);   // hand the clock back to the launcher
     const esp_partition_t *factory = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
@@ -457,7 +460,7 @@ static void flash_launcher_bin(){
         if((total & 0x3FFF)==0) lv_timer_handler();
     }
     f.close();
-    if(Update.end(true)){ delay(300); esp_restart(); } else { return_to_launcher(); }
+    if(Update.end(true)){ daily_stats_save(); delay(300); esp_restart(); } else { return_to_launcher(); }
 }
 
 // =====================================================================
@@ -500,8 +503,11 @@ static void wifi_quick_sync(){
     WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
 }
 static void sd_ensure_dirs(){
-    if(!SD_MMC.exists("/WATCH"))          SD_MMC.mkdir("/WATCH");
-    if(!SD_MMC.exists("/WATCH/workouts")) SD_MMC.mkdir("/WATCH/workouts");
+    if(!SD_MMC.exists("/WATCH"))             SD_MMC.mkdir("/WATCH");
+    if(!SD_MMC.exists("/WATCH/workouts"))    SD_MMC.mkdir("/WATCH/workouts");
+    if(!SD_MMC.exists("/WATCH/Sync"))        SD_MMC.mkdir("/WATCH/Sync");
+    if(!SD_MMC.exists("/WATCH/Sync/sportos")) SD_MMC.mkdir("/WATCH/Sync/sportos");
+    if(!SD_MMC.exists("/WATCH/Sync/outbox")) SD_MMC.mkdir("/WATCH/Sync/outbox");
 }
 
 // =====================================================================
@@ -1710,6 +1716,7 @@ static void finish_workout(){
     evaluate_achievements_after_session(sec);
     save_player(); save_settings();
     log_session_csv();
+    daily_stats_save();
     open_summary(xp_gain);
 }
 
@@ -1955,6 +1962,110 @@ static void unlock_ach(int id){
 }
 
 // =====================================================================
+//  SportOS daily stats log -> /WATCH/Sync/sportos + /WATCH/Sync/outbox
+//  One JSON log per local day. The CSV writer in /WATCH/workouts stays
+//  unchanged. log_id is stable, so repeated delivery does not duplicate.
+// =====================================================================
+static bool daily_stats_valid_day(const String &day){
+    if(day.length()!=10 || day[4]!='-' || day[7]!='-') return false;
+    for(int i=0;i<10;i++){
+        if(i==4 || i==7) continue;
+        if(day[i]<'0' || day[i]>'9') return false;
+    }
+    return true;
+}
+static String daily_stats_source_path(const String &day){
+    return String("/WATCH/Sync/sportos/sportos-")+day+".json";
+}
+static String daily_stats_outbox_path(const String &day){
+    return String("/WATCH/Sync/outbox/sportos-")+day+".json";
+}
+static bool daily_stats_write_atomic(const String &path, const String &text){
+    String tmp=path+".tmp";
+    if(SD_MMC.exists(tmp.c_str())) SD_MMC.remove(tmp.c_str());
+    File f=SD_MMC.open(tmp.c_str(),FILE_WRITE);
+    if(!f) return false;
+    size_t written=f.write((const uint8_t*)text.c_str(), text.length());
+    f.close();
+    if(written!=text.length()){ SD_MMC.remove(tmp.c_str()); return false; }
+    if(SD_MMC.exists(path.c_str())) SD_MMC.remove(path.c_str());
+    if(!SD_MMC.rename(tmp.c_str(), path.c_str())){
+        SD_MMC.remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+static void daily_stats_write_day(const String &day, int steps){
+    if(!daily_stats_valid_day(day)) return;
+    if(steps<0) steps=0;
+    time_t now=time(nullptr);
+    struct tm utc; gmtime_r(&now,&utc);
+    char stamp[24]; strftime(stamp,sizeof(stamp),"%Y-%m-%dT%H:%M:%SZ",&utc);
+    char wk[20]; snprintf(wk,sizeof(wk),"%.3f",S.weekly_done_km);
+    String log; log.reserve(360);
+    log += "{\n  \"schema_version\": 1,\n";
+    log += "  \"log_id\": \"sportos-" + day + "\",\n";
+    log += "  \"device_id\": \"dc-v1\",\n";
+    log += "  \"source\": \"sportos\",\n";
+    log += "  \"day\": \"" + day + "\",\n";
+    log += "  \"updated_at\": \"" + String(stamp) + "\",\n";
+    log += "  \"steps\": " + String(steps) + ",\n";
+    log += "  \"step_goal\": " + String(S.daily_step_goal) + ",\n";
+    log += "  \"week_distance_km\": " + String(wk) + ",\n";
+    log += "  \"week_goal_km\": " + String(S.weekly_goal_km) + ",\n";
+    log += "  \"xp\": " + String(P.xp) + ",\n";
+    log += "  \"level\": " + String(P.level) + ",\n";
+    log += "  \"streak\": " + String(P.streak) + "\n}\n";
+    sd_ensure_dirs();
+    daily_stats_write_atomic(daily_stats_source_path(day), log);
+    // Backup copy for the companion app. LauncherOS can also make this copy.
+    daily_stats_write_atomic(daily_stats_outbox_path(day), log);
+}
+static int daily_stats_extract_steps(const String &body){
+    int p=body.indexOf("\"steps\"");
+    if(p<0) return -1;
+    p=body.indexOf(':',p);
+    if(p<0) return -1;
+    p++;
+    while(p<(int)body.length() && (body[p]==' ' || body[p]=='\t' || body[p]=='\n')) p++;
+    long v=0; int digits=0;
+    while(p<(int)body.length() && body[p]>='0' && body[p]<='9'){
+        if(v<10000000L) v=v*10+(body[p]-'0');
+        p++; digits++;
+    }
+    return digits>0 ? (int)v : -1;
+}
+static bool daily_stats_local_day(char *out, size_t n){
+    struct tm tm; if(!getLocalTime(&tm,5)) return false;
+    strftime(out,n,"%Y-%m-%d",&tm);
+    return daily_stats_valid_day(String(out));
+}
+static void daily_stats_save(){
+    char ymd[16]; if(!daily_stats_local_day(ymd,sizeof(ymd))) return;
+    String today(ymd);
+    if(S.today_ymd.length()==0){ S.today_ymd=today; save_settings(); }
+    if(S.today_ymd != today){ daily_rollover_tick(); return; }
+    daily_stats_write_day(today, S.today_steps);
+}
+static void daily_stats_open(){
+    char ymd[16]; if(!daily_stats_local_day(ymd,sizeof(ymd))) return;
+    String today(ymd);
+    if(S.today_ymd.length()==0){ S.today_ymd=today; save_settings(); }
+    else if(S.today_ymd != today){
+        daily_rollover_tick();
+        if(S.today_ymd != today) return;
+    }
+    // Same day: continue the existing log and never drop already saved steps.
+    File f=SD_MMC.open(daily_stats_source_path(today).c_str(),FILE_READ);
+    if(f){
+        String body=f.readString(); f.close();
+        int logged=daily_stats_extract_steps(body);
+        if(logged>S.today_steps){ S.today_steps=logged; save_settings(); }
+    }
+    daily_stats_save();
+}
+
+// =====================================================================
 //  v3:  daily rollover  (call from wf_upd)
 // =====================================================================
 static void daily_rollover_tick(){
@@ -1962,12 +2073,14 @@ static void daily_rollover_tick(){
     char ymd[16]; strftime(ymd,16,"%Y-%m-%d",&tm);
     if(S.today_ymd.length()==0){ S.today_ymd = ymd; return; }
     if(S.today_ymd == ymd) return;
+    daily_stats_write_day(S.today_ymd, S.today_steps); // finalize the old day
     // new day: shift history left, drop oldest, append yesterday's total
     for(int i=0;i<6;i++) S.step_hist[i] = S.step_hist[i+1];
     S.step_hist[6]   = S.today_steps;
     S.today_steps    = 0;
     S.today_ymd      = ymd;
     save_settings();
+    daily_stats_write_day(String(ymd), S.today_steps); // start the new day log
 }
 
 // =====================================================================
@@ -3759,6 +3872,8 @@ void setup(){
     splash_show();
     load_player();
     load_settings();
+    daily_rollover_tick();
+    daily_stats_open();
     load_motion_reference();
     load_user_presets();
     build_screen_face();
@@ -3815,6 +3930,7 @@ void loop(){
         t_save = now;
         daily_rollover_tick();
         save_settings();
+        daily_stats_save();
         // also unlock daily-10k badge live, not just post-session
         if(S.today_steps >= 10000) unlock_ach(ACH_STEPS_10K);
     }

@@ -31,6 +31,7 @@ class AppState extends ChangeNotifier {
   List<PendingInstall> pending = [];
   List<InstallJob> jobs = [];
   List<SportSession> sessions = [];
+  List<DailyStatsLog> dailyLogs = [];
 
   String themeId = 'core';
   String profileName = 'Local user';
@@ -83,6 +84,8 @@ class AppState extends ChangeNotifier {
     }
 
     sessions = await database.loadSessions(device!.deviceId);
+    dailyLogs = await database.loadDailyStatsLogs(device!.deviceId);
+    await syncWatchLogs();
     _addDiagnostic('App opened with saved local state.');
     notifyListeners();
     await refreshLibrary();
@@ -129,6 +132,35 @@ class AppState extends ChangeNotifier {
       refreshing = false;
       notifyListeners();
     }
+    await syncWatchLogs();
+  }
+
+  /// Pulls SportOS daily stats logs from the watch outbox. Safe to call when
+  /// the watch has no logs or delivers the same log more than once.
+  Future<void> syncWatchLogs() async {
+    try {
+      final incoming = await transport.getDailyStatsLogs();
+      await acceptDailyStatsLogs(incoming);
+    } catch (_) {
+      _addDiagnostic('SportOS daily stats sync failed.');
+      notifyListeners();
+    }
+  }
+
+  /// Accepts one or more daily logs. Storage is keyed by log_id, so the same
+  /// log twice, or from SportOS then LauncherOS, makes one stored entry.
+  Future<void> acceptDailyStatsLogs(List<DailyStatsLog> logs) async {
+    if (logs.isEmpty) return;
+    final devId = device?.deviceId ?? logs.first.deviceId;
+    final normalized = logs
+        .map((log) => log.copyWith(deviceId: devId))
+        .toList(growable: false);
+    await database.saveDailyStatsLogs(normalized);
+    dailyLogs = await database.loadDailyStatsLogs(devId);
+    _addDiagnostic(
+      'SportOS daily stats: ${normalized.length} delivered, ${dailyLogs.length} stored.',
+    );
+    notifyListeners();
   }
 
   CatalogueEntry? entryFor(String osId) {
@@ -243,6 +275,7 @@ class AppState extends ChangeNotifier {
   Future<void> launchOs(String osId) async {
     await transport.launchOs(osId);
     await _loadDevice();
+    await syncWatchLogs();
     _addDiagnostic(
         'Launched ${device?.activeOsName ?? osId} on the simulated watch.');
     notifyListeners();
@@ -258,6 +291,7 @@ class AppState extends ChangeNotifier {
   Future<void> reconnect() async {
     await transport.reconnect();
     await _loadDevice();
+    await syncWatchLogs();
     _addDiagnostic('Reconnected to the simulated watch.');
     notifyListeners();
   }
@@ -318,6 +352,8 @@ class AppState extends ChangeNotifier {
               })
           .toList(growable: false),
       'sessions': sessionJson,
+      'daily_stats_logs':
+          dailyLogs.map((log) => log.toJson()).toList(growable: false),
     };
     return const JsonEncoder.withIndent('  ').convert(payload);
   }

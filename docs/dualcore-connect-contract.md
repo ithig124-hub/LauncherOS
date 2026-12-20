@@ -132,8 +132,8 @@ before it moves the file into `/WATCH/bin`.
 
 ## LauncherOS V2 mapping
 
-`V2/LauncherOS/DualCoreMapping.h` and `.cpp` read `pending.json` and
-`inventory.json`.
+The mapping code lives inline in `V2/LauncherOS/LauncherOS.ino` (namespace
+`DualCoreMapping`) and reads `pending.json` and `inventory.json`.
 
 - On boot, and after Settings > Resync SD, LauncherOS calls
   `DualCoreMapping::begin()` before `scan_apps()`.
@@ -152,11 +152,56 @@ The app's transport interface implements the same handoff. This build ships
 with a simulated transport. A real BLE/Wi-Fi watch link must implement the same
 methods before hardware installs can work.
 
+## SportOS daily stats logs
+
+SportOS writes one stats log per local day. The existing workout CSV files in
+`/WATCH/workouts/` are unchanged.
+
+| Path | Purpose |
+| --- | --- |
+| `/WATCH/Sync/sportos/sportos-YYYY-MM-DD.json` | SportOS source log for that local day. |
+| `/WATCH/Sync/outbox/sportos-YYYY-MM-DD.json` | Copy ready for the companion app. |
+
+- On boot, SportOS opens today's log. If today's file exists, it keeps the
+  saved step count and continues that same file.
+- SportOS updates today's log every minute, after a workout finishes, on day
+  rollover, and when it returns to LauncherOS.
+- A new local day writes a new file. The old day is finalized first.
+- SportOS writes both the source and the outbox copy. LauncherOS also scans
+  `/WATCH/Sync/sportos/` on boot and after Resync SD and refreshes the outbox.
+  Either app can therefore make the backup available to the companion app.
+- The app accepts the same log again without a duplicate. Storage uses
+  `log_id` as the key. An older snapshot never replaces a newer one.
+
+Daily stats log schema:
+
+```json
+{
+  "schema_version": 1,
+  "log_id": "sportos-2026-12-20",
+  "device_id": "dc-v1",
+  "source": "sportos",
+  "day": "2026-12-20",
+  "updated_at": "2026-12-20T18:22:00Z",
+  "steps": 4321,
+  "step_goal": 8000,
+  "week_distance_km": 12.500,
+  "week_goal_km": 20,
+  "xp": 140,
+  "level": 2,
+  "streak": 3
+}
+```
+
+`log_id` is `sportos-YYYY-MM-DD`. `day` is the local date on the watch.
+`updated_at` is UTC. The app validates `schema_version` 1, `log_id`, the day
+format, `updated_at`, and non-negative steps before saving.
+
 ## Activity records (ready for Strava in phase 3)
 
-`SportOS` will write completed records atomically under `/WATCH/Sync/` in
-phase 3. The app model and database table are already present. The record
-schema is versioned and uses a stable UUID:
+Per-session activity records remain ready for SportOS and Strava in phase 3.
+The app model and database table are present. The record schema is versioned
+and uses a stable UUID:
 
 ```json
 {

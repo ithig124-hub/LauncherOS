@@ -33,7 +33,7 @@ class LocalDatabase {
         path ?? p.join(await getDatabasesPath(), 'dualcore_connect.db');
     final db = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       onCreate: (database, version) async {
         await database.execute('''
           CREATE TABLE paired_devices (
@@ -138,9 +138,36 @@ class LocalDatabase {
             value TEXT NOT NULL
           )
         ''');
+        await _createDailyStatsTable(database);
+      },
+      onUpgrade: (database, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _createDailyStatsTable(database);
+        }
       },
     );
     return LocalDatabase._(db);
+  }
+
+  static Future<void> _createDailyStatsTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS daily_stats_logs (
+        log_id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        day TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        steps INTEGER NOT NULL,
+        step_goal INTEGER NOT NULL,
+        schema_version INTEGER NOT NULL,
+        raw_json TEXT NOT NULL,
+        received_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_daily_stats_device_day '
+      'ON daily_stats_logs (device_id, day)',
+    );
   }
 
   Future<void> close() => _db.close();
@@ -318,6 +345,69 @@ class LocalDatabase {
       );
       final merged = Map<String, Object?>.from(row)..['laps'] = lapRows;
       out.add(SportSession.fromDbMap(merged));
+    }
+    return out;
+  }
+
+  /// Upserts a SportOS daily stats log by log_id. A duplicate delivery updates
+  /// the same row; an older snapshot never replaces a newer one.
+  Future<bool> saveDailyStatsLog(DailyStatsLog log) async {
+    final rows = await _db.query(
+      'daily_stats_logs',
+      columns: ['updated_at'],
+      where: 'log_id = ?',
+      whereArgs: [log.logId],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) {
+      final existing = DateTime.tryParse(rows.first['updated_at'].toString());
+      if (existing != null && existing.toUtc().isAfter(log.updatedAt.toUtc())) {
+        return false;
+      }
+    }
+    await _db.insert(
+      'daily_stats_logs',
+      {
+        'log_id': log.logId,
+        'device_id': log.deviceId,
+        'source': log.source,
+        'day': log.day,
+        'updated_at': log.updatedAt.toUtc().toIso8601String(),
+        'steps': log.steps,
+        'step_goal': log.stepGoal,
+        'schema_version': log.schemaVersion,
+        'raw_json': jsonEncode(log.toJson()),
+        'received_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    return true;
+  }
+
+  Future<void> saveDailyStatsLogs(List<DailyStatsLog> logs) async {
+    for (final log in logs) {
+      await saveDailyStatsLog(log);
+    }
+  }
+
+  Future<List<DailyStatsLog>> loadDailyStatsLogs(String deviceId) async {
+    final rows = await _db.query(
+      'daily_stats_logs',
+      where: 'device_id = ?',
+      whereArgs: [deviceId],
+      orderBy: 'day DESC',
+    );
+    final out = <DailyStatsLog>[];
+    for (final row in rows) {
+      try {
+        final raw = Map<String, Object?>.from(
+          jsonDecode(row['raw_json'].toString()) as Map,
+        );
+        final log = DailyStatsLog.fromJson(raw);
+        out.add(log.copyWith(deviceId: row['device_id'].toString()));
+      } catch (_) {
+        // Ignore a damaged row; the watch can deliver the log again.
+      }
     }
     return out;
   }
