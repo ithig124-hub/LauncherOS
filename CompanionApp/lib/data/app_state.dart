@@ -7,10 +7,13 @@ import '../models/activity_record.dart';
 import '../models/catalog_entry.dart';
 import '../models/device_models.dart';
 import '../models/install_job.dart';
+import '../models/strava_models.dart';
 import 'catalogue_repository.dart';
 import 'device_transport.dart';
 import 'install_service.dart';
 import 'local_database.dart';
+import 'strava_service.dart';
+import 'strava_tcx.dart';
 
 class AppState extends ChangeNotifier {
   AppState({
@@ -18,12 +21,14 @@ class AppState extends ChangeNotifier {
     required this.catalogue,
     required this.transport,
     required this.installs,
+    this.strava,
   });
 
   final LocalDatabase database;
   final CatalogueRepository catalogue;
   final DeviceTransport transport;
   final InstallService installs;
+  final StravaService? strava;
 
   List<CatalogueEntry> library = [];
   DeviceInfo? device;
@@ -38,6 +43,16 @@ class AppState extends ChangeNotifier {
   bool notificationsEnabled = true;
   bool autoCheckUpdates = true;
   bool wifiOnlyTransfers = true;
+
+  // Strava state. Tokens live in the phone secure store through StravaService.
+  StravaTokens? stravaTokens;
+  bool stravaLinked = false;
+  bool stravaUploadEnabled = false;
+  bool stravaWifiOnly = true;
+  bool stravaConnecting = false;
+  bool stravaProcessing = false;
+  String? stravaWarning;
+  final Map<String, WatchWorkoutUpload> _watchUploads = {};
 
   bool refreshing = false;
   bool offline = false;
@@ -55,6 +70,19 @@ class AppState extends ChangeNotifier {
     autoCheckUpdates =
         (await database.getPreference('auto_check_updates')) != 'false';
     wifiOnlyTransfers = (await database.getPreference('wifi_only')) != 'false';
+    stravaUploadEnabled =
+        (await database.getPreference('strava_upload_enabled')) == 'true';
+    stravaWifiOnly =
+        (await database.getPreference('strava_wifi_only')) != 'false';
+    if (strava != null) {
+      try {
+        stravaTokens = await strava!.loadTokens();
+        stravaLinked = stravaTokens != null;
+      } catch (_) {
+        stravaTokens = null;
+        stravaLinked = false;
+      }
+    }
 
     final cached = await catalogue.loadCached();
     if (cached != null) {
@@ -86,6 +114,10 @@ class AppState extends ChangeNotifier {
     sessions = await database.loadSessions(device!.deviceId);
     dailyLogs = await database.loadDailyStatsLogs(device!.deviceId);
     await syncWatchLogs();
+    await syncWatchStrava();
+    if (stravaUploadEnabled && stravaLinked) {
+      unawaited(processStravaQueue());
+    }
     _addDiagnostic('App opened with saved local state.');
     notifyListeners();
     await refreshLibrary();
@@ -162,6 +194,349 @@ class AppState extends ChangeNotifier {
     );
     notifyListeners();
   }
+
+  /// Pulls finished SportOS session announcements from the watch and keeps
+  /// one local record per session log_id. Repeats never create a second row.
+  Future<void> syncWatchStrava() async {
+    if (strava == null) return;
+    final devId = device?.deviceId ?? 'dc-v1-sim-001';
+    List<WatchWorkoutUpload> uploads;
+    try {
+      uploads = await transport.getWorkoutUploads();
+    } catch (_) {
+      _addDiagnostic('SportOS Strava session sync failed.');
+      return;
+    }
+    var changed = false;
+    for (final upload in uploads) {
+      _watchUploads[upload.logId] = upload;
+      final index = sessions.indexWhere((s) => s.id == upload.logId);
+      if (index < 0) {
+        final session = SportSession(
+          id: upload.logId,
+          deviceId: devId,
+          schemaVersion: 1,
+          sport: upload.sport.toLowerCase(),
+          startUtc: upload.startUtc,
+          durationSeconds: upload.durationSeconds,
+          distanceMeters: null,
+          distanceSource: 'none',
+          notes: '',
+          laps: const [],
+          uploadState: uploadStateForWatch(upload.state),
+          stravaActivityId: upload.stravaActivityId,
+        );
+        await database.saveSession(session);
+        sessions.add(session);
+        changed = true;
+        continue;
+      }
+      final existing = sessions[index];
+      SportSession? next;
+      if (upload.state == 'uploaded' &&
+          existing.uploadState != StravaUploadState.uploaded) {
+        next = existing.copyWith(
+          uploadState: StravaUploadState.uploaded,
+          stravaActivityId: upload.stravaActivityId,
+        );
+      } else if (upload.state == 'queued' &&
+          existing.uploadState == StravaUploadState.notQueued) {
+        next = existing.copyWith(uploadState: StravaUploadState.queued);
+      }
+      if (next != null) {
+        sessions[index] = next;
+        await database.saveSession(next);
+        changed = true;
+      }
+    }
+    if (changed) {
+      sessions = await database.loadSessions(devId);
+      notifyListeners();
+    }
+  }
+
+  /// Uploads queued sessions only when the user enabled upload and linked
+  /// Strava. Wi-Fi only is the default. A failed session waits for retry.
+  Future<void> processStravaQueue() async {
+    final service = strava;
+    if (service == null || !stravaLinked || !stravaUploadEnabled) return;
+    if (stravaWifiOnly && !(await service.onWifi())) {
+      stravaWarning = 'Waiting for Wi-Fi to upload to Strava.';
+      _addDiagnostic('Strava upload waits for Wi-Fi (Wi-Fi only is on).');
+      notifyListeners();
+      return;
+    }
+    if (stravaProcessing) return;
+    stravaProcessing = true;
+    notifyListeners();
+    try {
+      final pending = sessions
+          .where((s) =>
+              s.uploadState == StravaUploadState.queued ||
+              s.uploadState == StravaUploadState.uploading)
+          .map((s) => s.id)
+          .toList(growable: false);
+      for (final id in pending) {
+        final index = sessions.indexWhere((s) => s.id == id);
+        if (index < 0) continue;
+        final session = sessions[index];
+        if (session.uploadState != StravaUploadState.queued &&
+            session.uploadState != StravaUploadState.uploading) {
+          continue;
+        }
+        await _uploadSession(session);
+      }
+    } finally {
+      stravaProcessing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _uploadSession(SportSession session) async {
+    final service = strava;
+    if (service == null) return;
+    String? uploadId = session.stravaUploadId;
+    stravaWarning = null;
+    try {
+      var upload = _watchUploads[session.id];
+      if (upload == null) {
+        await syncWatchStrava();
+        upload = _watchUploads[session.id];
+      }
+      if (upload == null) {
+        throw const FormatException('The watch session record is missing.');
+      }
+      final csvText = await transport.readWorkoutCsv(upload.csvPath);
+      if (csvText == null || csvText.trim().isEmpty) {
+        throw const FormatException('The workout CSV is empty or missing.');
+      }
+      DailyStatsLog? dailyLog;
+      for (final log in dailyLogs) {
+        if (log.logId == upload.dailyLogId) {
+          dailyLog = log;
+          break;
+        }
+      }
+      if (dailyLog == null) {
+        await syncWatchLogs();
+        for (final log in dailyLogs) {
+          if (log.logId == upload.dailyLogId) {
+            dailyLog = log;
+            break;
+          }
+        }
+      }
+      if (dailyLog == null) {
+        throw FormatException(
+            'Daily stats log ${upload.dailyLogId} was not found.');
+      }
+      final tcx = buildTcx(
+        upload: upload,
+        csvText: csvText,
+        dailyLog: dailyLog,
+      );
+
+      await _setSessionUploadState(
+        session.id,
+        StravaUploadState.uploading,
+        stravaUploadId: uploadId,
+      );
+      await _updateWatchUploadState(session.id, 'uploading');
+
+      final result = await service.upload(
+        logId: session.id,
+        tcx: tcx.xml,
+        activityType: tcx.activityType,
+        name: tcx.name,
+        description: tcx.description,
+        existingUploadId: uploadId,
+      );
+      await _setSessionUploadState(
+        session.id,
+        StravaUploadState.uploaded,
+        stravaUploadId: result.uploadId,
+        stravaActivityId: result.activityId,
+      );
+      await _updateWatchUploadState(
+        session.id,
+        'uploaded',
+        stravaActivityId: result.activityId,
+      );
+      _addDiagnostic(
+          'Strava uploaded ${session.id} as activity ${result.activityId}.');
+    } on StravaRefreshException catch (e) {
+      await _failStravaSession(session.id, e.message, uploadId: uploadId);
+    } on StravaNotLinkedException catch (e) {
+      await _failStravaSession(session.id, e.message, uploadId: uploadId);
+    } on StravaNetworkException catch (e) {
+      await _failStravaSession(session.id, e.message,
+          uploadId: e.uploadId ?? uploadId);
+    } on StravaUploadException catch (e) {
+      await _failStravaSession(session.id, e.message,
+          uploadId: e.uploadId ?? uploadId);
+    } catch (e) {
+      await _failStravaSession(
+        session.id,
+        e is FormatException ? e.message : 'Strava upload failed: $e',
+        uploadId: uploadId,
+      );
+    }
+  }
+
+  Future<void> _failStravaSession(String sessionId, String message,
+      {String? uploadId}) async {
+    await _setSessionUploadState(
+      sessionId,
+      StravaUploadState.failed,
+      stravaUploadId: uploadId,
+    );
+    await _updateWatchUploadState(sessionId, 'failed');
+    stravaWarning = message;
+    _addDiagnostic('Strava upload failed for $sessionId: $message');
+  }
+
+  Future<void> _setSessionUploadState(
+    String sessionId,
+    StravaUploadState state, {
+    String? stravaUploadId,
+    String? stravaActivityId,
+  }) async {
+    final index = sessions.indexWhere((s) => s.id == sessionId);
+    if (index < 0) return;
+    final current = sessions[index];
+    final updated = SportSession(
+      id: current.id,
+      deviceId: current.deviceId,
+      schemaVersion: current.schemaVersion,
+      sport: current.sport,
+      startUtc: current.startUtc,
+      durationSeconds: current.durationSeconds,
+      distanceMeters: current.distanceMeters,
+      distanceSource: current.distanceSource,
+      notes: current.notes,
+      laps: current.laps,
+      uploadState: state,
+      stravaUploadId: stravaUploadId ?? current.stravaUploadId,
+      stravaActivityId: stravaActivityId ?? current.stravaActivityId,
+    );
+    sessions[index] = updated;
+    await database.saveSession(updated);
+    notifyListeners();
+  }
+
+  Future<void> _updateWatchUploadState(
+    String logId,
+    String state, {
+    String? stravaActivityId,
+  }) async {
+    try {
+      await transport.updateWorkoutUploadState(
+        logId: logId,
+        state: state,
+        stravaActivityId: stravaActivityId,
+      );
+      final upload = _watchUploads[logId];
+      if (upload != null) {
+        _watchUploads[logId] = upload.copyWith(
+          state: state,
+          stravaActivityId: stravaActivityId,
+          updatedAt: DateTime.now().toUtc(),
+        );
+      }
+    } catch (_) {
+      _addDiagnostic('Could not write Strava state to the watch.');
+    }
+  }
+
+  Future<void> retryStravaUpload(String sessionId) async {
+    final index = sessions.indexWhere((s) => s.id == sessionId);
+    if (index < 0) return;
+    if (sessions[index].uploadState == StravaUploadState.uploaded) return;
+    await _setSessionUploadState(sessionId, StravaUploadState.queued);
+    await _updateWatchUploadState(sessionId, 'queued');
+    await processStravaQueue();
+  }
+
+  Future<void> retryAllFailedStrava() async {
+    for (final session in sessions
+        .where((s) => s.uploadState == StravaUploadState.failed)
+        .map((s) => s.id)
+        .toList(growable: false)) {
+      await _setSessionUploadState(session, StravaUploadState.queued);
+      await _updateWatchUploadState(session, 'queued');
+    }
+    await processStravaQueue();
+  }
+
+  Future<void> connectStrava() async {
+    final service = strava;
+    if (service == null) {
+      stravaWarning = 'Strava is not configured in this build.';
+      notifyListeners();
+      return;
+    }
+    if (stravaConnecting) return;
+    stravaConnecting = true;
+    stravaWarning = null;
+    notifyListeners();
+    try {
+      final tokens = await service.connect();
+      stravaTokens = tokens;
+      stravaLinked = true;
+      _addDiagnostic('Strava linked on this phone.');
+      stravaConnecting = false;
+      notifyListeners();
+      if (stravaUploadEnabled) await processStravaQueue();
+      return;
+    } catch (e) {
+      stravaWarning = e.toString();
+      _addDiagnostic('Strava link failed: $e');
+    } finally {
+      stravaConnecting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> unlinkStrava() async {
+    final service = strava;
+    if (service == null) return;
+    await service.unlink();
+    stravaTokens = null;
+    stravaLinked = false;
+    stravaWarning = null;
+    _addDiagnostic('Strava unlinked on this phone. Tokens were cleared.');
+    notifyListeners();
+  }
+
+  Future<void> setStravaUploadEnabled(bool value) async {
+    stravaUploadEnabled = value;
+    await database.setPreference(
+        'strava_upload_enabled', value ? 'true' : 'false');
+    _addDiagnostic(value
+        ? 'Strava upload enabled for finished SportOS sessions.'
+        : 'Strava upload disabled.');
+    notifyListeners();
+    if (value) await processStravaQueue();
+  }
+
+  Future<void> setStravaWifiOnly(bool value) async {
+    stravaWifiOnly = value;
+    await database.setPreference('strava_wifi_only', value ? 'true' : 'false');
+    notifyListeners();
+    if (value) await processStravaQueue();
+  }
+
+  List<SportSession> get stravaQueued => sessions
+      .where((s) =>
+          s.uploadState == StravaUploadState.queued ||
+          s.uploadState == StravaUploadState.uploading)
+      .toList(growable: false);
+  List<SportSession> get stravaUploaded => sessions
+      .where((s) => s.uploadState == StravaUploadState.uploaded)
+      .toList(growable: false);
+  List<SportSession> get stravaFailed => sessions
+      .where((s) => s.uploadState == StravaUploadState.failed)
+      .toList(growable: false);
 
   CatalogueEntry? entryFor(String osId) {
     for (final entry in library) {
@@ -276,6 +651,7 @@ class AppState extends ChangeNotifier {
     await transport.launchOs(osId);
     await _loadDevice();
     await syncWatchLogs();
+    await syncWatchStrava();
     _addDiagnostic(
         'Launched ${device?.activeOsName ?? osId} on the simulated watch.');
     notifyListeners();
@@ -292,6 +668,7 @@ class AppState extends ChangeNotifier {
     await transport.reconnect();
     await _loadDevice();
     await syncWatchLogs();
+    await syncWatchStrava();
     _addDiagnostic('Reconnected to the simulated watch.');
     notifyListeners();
   }
@@ -354,6 +731,14 @@ class AppState extends ChangeNotifier {
       'sessions': sessionJson,
       'daily_stats_logs':
           dailyLogs.map((log) => log.toJson()).toList(growable: false),
+      'strava': {
+        'linked': stravaLinked,
+        'upload_enabled': stravaUploadEnabled,
+        'wifi_only': stravaWifiOnly,
+        'queued': stravaQueued.length,
+        'uploaded': stravaUploaded.length,
+        'failed': stravaFailed.length,
+      },
     };
     return const JsonEncoder.withIndent('  ').convert(payload);
   }

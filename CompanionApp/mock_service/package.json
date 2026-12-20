@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
+    "strava": "node strava_fake_server.mjs",
     "fixtures": "node build_fixtures.mjs"
   }
 }

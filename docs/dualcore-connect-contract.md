@@ -197,11 +197,11 @@ Daily stats log schema:
 `updated_at` is UTC. The app validates `schema_version` 1, `log_id`, the day
 format, `updated_at`, and non-negative steps before saving.
 
-## Activity records (ready for Strava in phase 3)
+## Activity records and Strava upload (phase 3)
 
-Per-session activity records remain ready for SportOS and Strava in phase 3.
-The app model and database table are present. The record schema is versioned
-and uses a stable UUID:
+Per-session activity records use a stable session log id. The app stores one
+`SportSession` row per session log id, and that same id is the Strava
+`external_id` dedupe key. The record schema is versioned:
 
 ```json
 {
@@ -221,8 +221,76 @@ and uses a stable UUID:
 ```
 
 The app stores an upload state per session: `notLinked`, `notQueued`, `queued`,
-`uploading`, `uploaded`, `failed`. Phase 3 will add the Strava client and fake
-OAuth/upload server. No Strava client or credential is in this phase.
+`uploading`, `uploaded`, `failed`. The Strava activity id is kept in
+`strava_activity_id` and the Strava upload id in `strava_upload_id`.
+
+### Strava login (OAuth with PKCE)
+
+- Each user links their own Strava account in the phone system browser.
+- The app uses OAuth 2.0 Authorization Code with PKCE (`S256`) and callback
+  `dualcoreconnect://strava-callback`.
+- Tokens are stored only in the phone secure storage. Unlink clears only that
+  phone's token entry.
+- The app has one Strava Worker address setting: `STRAVA_WORKER_URL`.
+  Default for local development: `http://localhost:8788`.
+- The Worker stub in `StravaWorker/` holds `STRAVA_CLIENT_ID` and
+  `STRAVA_CLIENT_SECRET` as Cloudflare secrets and swaps the code or refresh
+  token for tokens. No client id or secret is stored in the app, the watch or
+  the repository. The real Strava client id and secret are added later by the
+  owner.
+
+### Watch sidecar for a finished session
+
+SportOS keeps writing the existing `/WATCH/workouts/*.csv` files unchanged.
+After a successful CSV save it also writes a small sidecar:
+
+| Path | Purpose |
+| --- | --- |
+| `/WATCH/Sync/strava/<log_id>.json` | Finished session metadata, CSV path and upload state. |
+
+Sidecar schema:
+
+```json
+{
+  "schema_version": 1,
+  "log_id": "sportos-20261220_061500_00000042",
+  "daily_log_id": "sportos-2026-12-20",
+  "csv_path": "/WATCH/workouts/session_20261220_061500_00000042.csv",
+  "sport": "RUN",
+  "start_utc": "2026-12-20T06:00:00Z",
+  "duration_seconds": 1800,
+  "state": "ready",
+  "updated_at": "2026-12-20T06:30:00Z"
+}
+```
+
+- `state` is `ready`, `queued`, `uploading`, `uploaded` or `failed`.
+- In SportOS, the Tools menu line **Strava via DualCore Connect** shows this
+  state. Tapping the line marks the last finished session as `queued`.
+- The watch never holds a Strava password, token, client id or secret. It
+  never talks to Strava.
+- The app writes only the state and Strava activity id back to the sidecar.
+
+### Upload rules
+
+- Upload is off by default. The user turns it on in Settings.
+- Wi-Fi only is on by default.
+- The app builds TCX from the sidecar, the existing workouts CSV and the
+  matching daily stats log (`daily_log_id`). It uses the CSV sport, duration,
+  laps and measured distance source. It maps SportOS sport names to Strava
+  activity types and TCX sport values.
+- The TCX never adds GPS positions, heart rate, or distance when the CSV says
+  `not measured` or has no positive distance.
+- `log_id` is the dedupe key and Strava `external_id`. A repeated delivery,
+  repeat upload, or retry after a lost response must not make a second
+  activity. The app keeps the Strava activity id.
+
+### Fake Strava server
+
+`CompanionApp/mock_service/strava_fake_server.mjs` provides the Worker stub
+routes and a fake Strava OAuth/upload API on `http://localhost:8788` with
+fake-only test credentials. The Flutter tests use a local Dart fake HTTP server
+with the same flow.
 
 ## Brand and themes
 

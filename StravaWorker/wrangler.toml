@@ -1,0 +1,12 @@
+name = "dualcore-strava-worker"
+main = "src/index.js"
+compatibility_date = "2026-12-20"
+
+# No secrets are stored in this file or in the repository.
+# Add these with:
+#   npx wrangler secret put STRAVA_CLIENT_ID
+#   npx wrangler secret put STRAVA_CLIENT_SECRET
+#
+# Optional non-secret setting. The default is the app callback below.
+# [vars]
+# STRAVA_REDIRECT_URI = "dualcoreconnect://strava-callback"

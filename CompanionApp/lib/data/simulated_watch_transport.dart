@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import '../models/activity_record.dart';
 import '../models/catalog_entry.dart';
 import '../models/device_models.dart';
+import '../models/strava_models.dart';
 import '../security/package_verifier.dart';
 import 'device_transport.dart';
 
@@ -30,6 +31,8 @@ class SimulatedWatchTransport implements DeviceTransport {
   final List<PendingInstall> _pending = [];
   final Map<String, Uint8List> _staged = {};
   final Map<String, DailyStatsLog> _statsLogs = {};
+  final Map<String, WatchWorkoutUpload> _workoutUploads = {};
+  final Map<String, String> _workoutCsvs = {};
 
   void _seed() {
     final bundled = <String, List<Object>>{
@@ -123,6 +126,43 @@ class SimulatedWatchTransport implements DeviceTransport {
   void receiveDailyStatsLogForTest(DailyStatsLog log) {
     _statsLogs[log.logId] = log;
   }
+
+  @override
+  Future<List<WatchWorkoutUpload>> getWorkoutUploads() async {
+    final out = _workoutUploads.values.toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return List<WatchWorkoutUpload>.unmodifiable(out);
+  }
+
+  @override
+  Future<String?> readWorkoutCsv(String csvPath) async => _workoutCsvs[csvPath];
+
+  @override
+  Future<void> updateWorkoutUploadState({
+    required String logId,
+    required String state,
+    String? stravaActivityId,
+  }) async {
+    final upload = _workoutUploads[logId];
+    if (upload == null) return;
+    _workoutUploads[logId] = upload.copyWith(
+      state: state,
+      stravaActivityId: stravaActivityId,
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  /// Test helper: simulates one finished SportOS session CSV plus its sidecar.
+  void receiveWorkoutUploadForTest({
+    required WatchWorkoutUpload upload,
+    required String csvText,
+  }) {
+    _workoutUploads[upload.logId] = upload;
+    _workoutCsvs[upload.csvPath] = csvText;
+  }
+
+  WatchWorkoutUpload? workoutUploadForTest(String logId) =>
+      _workoutUploads[logId];
 
   @override
   Future<PendingInstall> stagePackage({

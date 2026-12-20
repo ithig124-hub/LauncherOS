@@ -118,21 +118,79 @@ class SettingsScreen extends StatelessWidget {
                                 ?.copyWith(fontWeight: FontWeight.w900),
                           ),
                         ),
-                        StatusPill(label: 'Not linked', color: spec.muted),
+                        StatusPill(
+                          label: state.stravaLinked ? 'Linked' : 'Not linked',
+                          color: state.stravaLinked ? spec.success : spec.muted,
+                        ),
                       ],
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'Each user will link their own Strava account. The companion app will handle login and queued run uploads over Wi-Fi. No key or token goes in the watch or the app.',
+                      'Each user links their own Strava account in the system browser with PKCE. Tokens stay in this phone secure storage. No key or token goes in the watch or the app.',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.onSurface.withOpacity(0.66),
                         height: 1.35,
                       ),
                     ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Queued ${state.stravaQueued.length} · Uploaded ${state.stravaUploaded.length} · Failed ${state.stravaFailed.length}',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurface.withOpacity(0.62),
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (state.stravaWarning != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        state.stravaWarning!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: spec.error,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 10),
-                    const FilledButton.tonal(
-                      onPressed: null,
-                      child: Text('Connect Strava (phase 3)'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (!state.stravaLinked)
+                          FilledButton.tonal(
+                            onPressed: state.stravaConnecting
+                                ? null
+                                : state.connectStrava,
+                            child: Text(state.stravaConnecting
+                                ? 'Opening Strava…'
+                                : 'Connect Strava'),
+                          ),
+                        if (state.stravaLinked)
+                          OutlinedButton(
+                            onPressed: state.unlinkStrava,
+                            child: const Text('Unlink Strava'),
+                          ),
+                        if (state.stravaFailed.isNotEmpty)
+                          OutlinedButton.icon(
+                            onPressed: state.retryAllFailedStrava,
+                            icon: const Icon(Icons.refresh_rounded),
+                            label: const Text('Retry failed'),
+                          ),
+                      ],
+                    ),
+                    const Divider(height: 24),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Upload finished SportOS sessions to Strava'),
+                      subtitle: const Text('Off by default. The watch only marks and shows state.'),
+                      value: state.stravaUploadEnabled,
+                      onChanged: state.setStravaUploadEnabled,
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Wi-Fi only for Strava uploads'),
+                      subtitle: const Text('On by default. Mobile data is not used.'),
+                      value: state.stravaWifiOnly,
+                      onChanged: state.setStravaWifiOnly,
                     ),
                   ],
                 ),
@@ -218,7 +276,7 @@ class SettingsScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'Activity and location stay local by default. Pairing, downloads and local history need no account. This build sends nothing to Strava or any analytics service.',
+                      'Activity and location stay local by default. Pairing, downloads and local history need no account. Strava upload runs only when you turn it on and link your own account. No analytics service is used.',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.onSurface.withOpacity(0.66),
                         height: 1.35,

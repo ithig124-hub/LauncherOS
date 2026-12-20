@@ -81,7 +81,8 @@ void main() {
     await tester.tap(find.text('Settings').last);
     await tester.pumpAndSettle();
     expect(find.text('Strava connection'), findsOneWidget);
-    expect(find.text('Connect Strava (phase 3)'), findsOneWidget);
+    expect(find.text('Connect Strava'), findsOneWidget);
+    expect(find.text('Upload finished SportOS sessions to Strava'), findsOneWidget);
 
     await tester.tap(find.text('Activity').last);
     await tester.pumpAndSettle();

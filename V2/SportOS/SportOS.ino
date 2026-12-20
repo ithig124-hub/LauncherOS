@@ -106,6 +106,7 @@ static void open_motion_lab();
 static void plus_tick();
 static void motion_sample(float ax, float ay, float az, float gx, float gy, float gz, bool gyro_ok);
 static bool motion_capture_busy();
+static void strava_meta_write();
 
 // v4: forward decl so Arduino IDE auto-generated prototypes
 //     (e.g. apply_preset_to_wk / start_with_preset) can reference this type
@@ -508,6 +509,7 @@ static void sd_ensure_dirs(){
     if(!SD_MMC.exists("/WATCH/Sync"))        SD_MMC.mkdir("/WATCH/Sync");
     if(!SD_MMC.exists("/WATCH/Sync/sportos")) SD_MMC.mkdir("/WATCH/Sync/sportos");
     if(!SD_MMC.exists("/WATCH/Sync/outbox")) SD_MMC.mkdir("/WATCH/Sync/outbox");
+    if(!SD_MMC.exists("/WATCH/Sync/strava")) SD_MMC.mkdir("/WATCH/Sync/strava");
 }
 
 // =====================================================================
@@ -1638,6 +1640,7 @@ static void log_session_csv(){
     g_session_saved=(f.getWriteError()==0);
     g_session_path=g_session_saved?path:String("");
     f.close();
+    if(g_session_saved) strava_meta_write();
 }
 
 static void open_summary(int xp_gain){
@@ -2063,6 +2066,124 @@ static void daily_stats_open(){
         if(logged>S.today_steps){ S.today_steps=logged; save_settings(); }
     }
     daily_stats_save();
+}
+
+// =====================================================================
+//  Strava via DualCore Connect (watch side)
+//  The watch never holds a Strava password or token. It only writes a small
+//  session sidecar next to the existing CSV and marks a finished session as
+//  queued from the SportOS menu. The companion app uploads it and can write
+//  the state back. The existing CSV writer above is not changed.
+// =====================================================================
+static String strava_latest_meta_path(){
+    sd_ensure_dirs();
+    String best="";
+    File dir=SD_MMC.open("/WATCH/Sync/strava");
+    if(!dir || !dir.isDirectory()){ if(dir) dir.close(); return best; }
+    File entry=dir.openNextFile();
+    while(entry){
+        if(!entry.isDirectory()){
+            String name=entry.name();
+            if(name.endsWith(".json")){
+                String full=name.startsWith("/")?name:(String("/WATCH/Sync/strava/")+name);
+                if(best.length()==0 || full>best) best=full;
+            }
+        }
+        entry.close();
+        entry=dir.openNextFile();
+    }
+    dir.close();
+    return best;
+}
+static String strava_json_string(const String &body, const char *key){
+    String needle=String("\"")+key+"\"";
+    int p=body.indexOf(needle);
+    if(p<0) return "";
+    p=body.indexOf(':',p);
+    if(p<0) return "";
+    int q=body.indexOf('"',p);
+    if(q<0) return "";
+    int e=body.indexOf('"',q+1);
+    if(e<0) return "";
+    return body.substring(q+1,e);
+}
+static String strava_last_state(){
+    String path=strava_latest_meta_path();
+    if(path.length()==0) return "";
+    File f=SD_MMC.open(path.c_str(),FILE_READ);
+    if(!f) return "";
+    String body=f.readString(); f.close();
+    String state=strava_json_string(body,"state");
+    return state.length()?state:String("ready");
+}
+static String strava_menu_label(){
+    String state=strava_last_state();
+    String word="NO SESSION";
+    if(state=="ready") word="READY";
+    else if(state=="queued") word="QUEUED";
+    else if(state=="uploading") word="UPLOADING";
+    else if(state=="uploaded") word="UPLOADED";
+    else if(state=="failed") word="FAILED";
+    return String("Strava via DualCore Connect · ")+word;
+}
+static void strava_menu_mark(){
+    String path=strava_latest_meta_path();
+    if(path.length()==0) return;
+    File f=SD_MMC.open(path.c_str(),FILE_READ);
+    if(!f) return;
+    String body=f.readString(); f.close();
+    String state=strava_json_string(body,"state");
+    if(state=="ready" || state=="failed" || state.length()==0){
+        int p=body.indexOf("\"state\"");
+        if(p>=0){
+            int c=body.indexOf(':',p);
+            int q=c>=0?body.indexOf('"',c):-1;
+            int e=q>=0?body.indexOf('"',q+1):-1;
+            if(q>=0 && e>q) body=body.substring(0,q+1)+String("queued")+body.substring(e);
+            daily_stats_write_atomic(path, body);
+        }
+    }
+}
+static void strava_meta_write(){
+    if(g_session_path.length()==0) return;
+    sd_ensure_dirs();
+    String fname=g_session_path;
+    int slash=fname.lastIndexOf('/');
+    if(slash>=0) fname=fname.substring(slash+1);
+    if(fname.endsWith(".csv")) fname=fname.substring(0,fname.length()-4);
+    String logId=fname;
+    if(!logId.startsWith("sportos-")) logId=String("sportos-")+logId;
+
+    char day[16]="";
+    struct tm tm; bool haveLocal=getLocalTime(&tm,5);
+    if(haveLocal) strftime(day,sizeof(day),"%Y-%m-%d",&tm);
+    String dailyLogId=haveLocal?String("sportos-")+String(day):String("");
+
+    uint32_t dur=elapsed_sec();
+    time_t now=time(nullptr);
+    char startBuf[24]="";
+    if(now>=TIME_VALID_MIN && dur>0){
+        struct tm utc; time_t st=now-(time_t)dur; gmtime_r(&st,&utc);
+        strftime(startBuf,sizeof(startBuf),"%Y-%m-%dT%H:%M:%SZ",&utc);
+    }
+    char stamp[24]="";
+    if(now>=TIME_VALID_MIN){
+        struct tm utc; time_t tnow=now; gmtime_r(&tnow,&utc);
+        strftime(stamp,sizeof(stamp),"%Y-%m-%dT%H:%M:%SZ",&utc);
+    } else snprintf(stamp,sizeof(stamp),"1970-01-01T00:00:00Z");
+
+    String path=String("/WATCH/Sync/strava/")+logId+".json";
+    String body; body.reserve(520);
+    body += "{\n  \"schema_version\": 1,\n";
+    body += "  \"log_id\": \""+logId+"\",\n";
+    body += "  \"daily_log_id\": \""+dailyLogId+"\",\n";
+    body += "  \"csv_path\": \""+g_session_path+"\",\n";
+    body += "  \"sport\": \""+String(SPORTS[WK.sport].name)+"\",\n";
+    body += "  \"start_utc\": \""+String(startBuf)+"\",\n";
+    body += "  \"duration_seconds\": "+String((unsigned long)dur)+",\n";
+    body += "  \"state\": \"ready\",\n";
+    body += "  \"updated_at\": \""+String(stamp)+"\"\n}\n";
+    daily_stats_write_atomic(path, body);
 }
 
 // =====================================================================
@@ -3413,6 +3534,11 @@ static void populate_home_tab(){
         plus_button(g_home_list,"MOTION LAB",[](lv_event_t*){open_motion_lab();});
         plus_button(g_home_list,"STATS",[](lv_event_t*){open_stats();});
         plus_button(g_home_list,"SETTINGS",[](lv_event_t*){open_settings();});
+        String stravaLabel=strava_menu_label();
+        plus_button(g_home_list,stravaLabel.c_str(),[](lv_event_t*){
+            strava_menu_mark();
+            populate_home_tab();
+        });
     }
 }
 static void open_home(){

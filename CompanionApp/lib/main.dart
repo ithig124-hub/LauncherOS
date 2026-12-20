@@ -10,6 +10,9 @@ import 'data/catalogue_repository.dart';
 import 'data/install_service.dart';
 import 'data/local_database.dart';
 import 'data/simulated_watch_transport.dart';
+import 'data/strava_oauth.dart';
+import 'data/strava_service.dart';
+import 'data/strava_token_store.dart';
 import 'security/package_verifier.dart';
 
 Future<void> main() async {
@@ -31,11 +34,19 @@ Future<void> main() async {
     transport: transport,
     tempDirectoryProvider: getTemporaryDirectory,
   );
+  final strava = StravaService(
+    client: client,
+    workerBaseUrl: AppConfig.stravaWorkerUrl,
+    apiBaseUrl: AppConfig.stravaApiBaseUrlFor(AppConfig.stravaWorkerUrl),
+    browser: AppLinksStravaBrowser(),
+    tokenStore: SecureStravaTokenStore(),
+  );
   final state = AppState(
     database: database,
     catalogue: catalogue,
     transport: transport,
     installs: installs,
+    strava: strava,
   );
   await state.init();
   runApp(CompanionApp(state: state));

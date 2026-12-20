@@ -120,7 +120,7 @@ class ActivityScreen extends StatelessWidget {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'Strava upload states are ready in the data model. The Strava login and upload client arrive in phase 3, with keys kept in a Worker.',
+                        'Strava upload runs only when enabled and linked on this phone. The watch marks a finished session and shows its state; it never holds a Strava password or token.',
                         style:
                             theme.textTheme.bodySmall?.copyWith(height: 1.35),
                       ),
@@ -291,6 +291,11 @@ class _SessionCard extends StatelessWidget {
               ],
             ),
           ),
+          if (session.uploadState == StravaUploadState.failed)
+            TextButton(
+              onPressed: () => state.retryStravaUpload(session.id),
+              child: const Text('Retry'),
+            ),
           const Icon(Icons.chevron_right_rounded),
         ],
       ),
@@ -345,6 +350,14 @@ class _SessionCard extends StatelessWidget {
                       : '${(session.distanceMeters! / 1000).toStringAsFixed(2)} km (${session.distanceSource})',
                 ),
                 _row(context, 'Heart rate', 'Not available on stock V1'),
+                _row(
+                  context,
+                  'Strava',
+                  session.uploadState == StravaUploadState.uploaded &&
+                          session.stravaActivityId != null
+                      ? '${session.uploadState.label} · activity ${session.stravaActivityId}'
+                      : session.uploadState.label,
+                ),
                 if (session.notes.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text('Notes',
@@ -368,8 +381,18 @@ class _SessionCard extends StatelessWidget {
                   ),
                 ],
                 const SizedBox(height: 12),
+                if (session.uploadState == StravaUploadState.failed) ...[
+                  FilledButton.tonal(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      state.retryStravaUpload(session.id);
+                    },
+                    child: const Text('Retry Strava upload'),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 Text(
-                  'Strava upload is not active in this phase. No session is sent anywhere.',
+                  'Strava upload runs only when enabled and linked on this phone.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurface.withOpacity(0.62),
                   ),
