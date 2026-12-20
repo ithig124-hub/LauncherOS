@@ -128,8 +128,8 @@ class OsDetailScreen extends StatelessWidget {
                     _kv(context, 'Minimum LauncherOS', entry.minLauncher),
                     _kv(
                       context,
-                      'Signature',
-                      'Verified Ed25519 metadata',
+                      'Verification',
+                      entry.verificationLabel,
                     ),
                     _kv(context, 'SHA-256',
                         '${entry.sha256.substring(0, 16)}…'),

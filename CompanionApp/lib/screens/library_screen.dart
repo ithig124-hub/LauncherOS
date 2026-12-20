@@ -37,6 +37,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
         for (final entry in state.library) {
           categories.add(entry.category);
         }
+        final allSigned =
+            state.library.isNotEmpty && state.library.every((entry) => !entry.isBucketSourced);
         final query = _search.text.trim().toLowerCase();
         final visible = state.library.where((entry) {
           if (_category != 'all' && entry.category != _category) {
@@ -170,7 +172,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     const SizedBox(width: 5),
                     Flexible(
                       child: Text(
-                        'Signed stable metadata',
+                        allSigned
+                            ? 'Signed stable metadata'
+                            : 'Bucket metadata · SHA-256 checked',
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: theme.colorScheme.onSurface.withOpacity(0.58),

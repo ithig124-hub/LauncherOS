@@ -40,7 +40,7 @@ class InstallQueueScreen extends StatelessWidget {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'The app checks the signature and SHA-256. The watch checks both again before commit. Cancel works only before the commit phase.',
+                        'The app checks the package metadata and SHA-256. The watch checks both again before commit. Cancel works only before the commit phase.',
                         style:
                             theme.textTheme.bodySmall?.copyWith(height: 1.35),
                       ),

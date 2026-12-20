@@ -1,0 +1,13 @@
+name = "dualcore-catalogue"
+main = "src/index.js"
+compatibility_date = "2026-12-20"
+
+# Read-only R2 bucket binding. No secrets are stored in this file.
+[[r2_buckets]]
+binding = "RELEASES"
+bucket_name = "dualcore-releases"
+
+# Optional dashboard settings are the same:
+#   Worker -> Settings -> Bindings -> R2 bucket
+#   Variable name: RELEASES
+#   R2 bucket: dualcore-releases

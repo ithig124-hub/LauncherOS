@@ -1,8 +1,33 @@
 # DualCore Connect companion app
 
-Flutter companion for the DualCore V1 watch. It runs on a local mock catalogue
-and a simulated watch transport in this phase. The shared contract lives in
+Flutter companion for the DualCore V1 watch. It runs against the real
+`CatalogueWorker` or a local mock catalogue, with a simulated watch transport
+in this phase. The shared contract lives in
 [`../docs/dualcore-connect-contract.md`](../docs/dualcore-connect-contract.md).
+
+## Run against the real CatalogueWorker
+
+The read-only Worker in [`../CatalogueWorker/`](../CatalogueWorker/README.md)
+reads the `dualcore-releases` R2 bucket through its `RELEASES` binding. The
+bucket public address is
+`https://pub-b1a9a53c99d940cd9b5f760df44239cf.r2.dev`; the app does not fetch
+it directly.
+
+The Worker follows `DualCore/Latest/stable.json` and the `release.json` it
+points to, adds optional packs from `Full Library/`, and never lists
+Experimental. The current experimental pointer names `X-001`, whose release
+manifest is 404, so Experimental is reported as unavailable. Point the app at
+the deployed Worker with the one catalogue setting:
+
+```bash
+cd CompanionApp
+flutter run --dart-define=CATALOG_BASE_URL=https://<worker>.<account>.workers.dev
+```
+
+The Worker deploy note is in `CatalogueWorker/README.md`: paste
+`CatalogueWorker/src/index.js` into the dashboard editor and add the R2 binding
+variable `RELEASES` to bucket `dualcore-releases`. No API keys or secrets are
+needed.
 
 ## Run against the mock catalogue
 
@@ -43,7 +68,8 @@ flutter analyze
 flutter test
 ```
 
-The tests cover catalogue signature/filtering, offline cache fallback, the full
+The tests cover catalogue signature/filtering, real bucket-shaped Worker entries
+without Ed25519 signatures, offline cache fallback, the full
 install pipeline, bad-hash rejection, protected systems, SQLite activity
 records with Strava upload states, SportOS daily stats deduplication, the full
 Strava PKCE + TCX upload path against a fake Strava server, duplicate

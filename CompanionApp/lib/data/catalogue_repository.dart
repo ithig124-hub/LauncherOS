@@ -154,7 +154,9 @@ class CatalogueRepository {
           !profiles.contains(AppConfig.deviceProfile)) {
         continue;
       }
-      final ok = await _verifier.verifyRawEntry(raw);
+      final ok = raw['source'] == 'dualcore-bucket'
+          ? _isValidBucketEntry(raw)
+          : await _verifier.verifyRawEntry(raw);
       if (!ok) {
         rejected++;
         continue;
@@ -168,6 +170,46 @@ class CatalogueRepository {
     entries
         .sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     return _ApprovedEntries(entries, rejected);
+  }
+
+  /// Entries from the read-only bucket Worker use the real R2 release
+  /// manifest fields and do not carry an Ed25519 signature. They are accepted
+  /// only when the required stable fields and bucket paths are valid. The app
+  /// still checks the downloaded package SHA-256 before install.
+  bool _isValidBucketEntry(Map<String, dynamic> raw) {
+    final id = raw['id'];
+    if (id is! String || !RegExp(r'^[a-z0-9][a-z0-9_-]*$').hasMatch(id)) {
+      return false;
+    }
+    final version = raw['version'];
+    if (version is! String || version.trim().isEmpty || version.contains('/')) {
+      return false;
+    }
+    final sha = raw['sha256'];
+    if (sha is! String || !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(sha)) {
+      return false;
+    }
+    final size = raw['size_bytes'];
+    if (size is! num || size <= 0 || size != size.toInt()) return false;
+    final artifact = raw['artifact'];
+    if (artifact is! String ||
+        artifact.contains('..') ||
+        artifact.contains('\\') ||
+        !(artifact.startsWith('DualCore/Releases/Stable/') ||
+            artifact.startsWith('Full Library/'))) {
+      return false;
+    }
+    final artifactName = raw['artifact_name'];
+    if (artifactName is! String ||
+        !RegExp(r'^[A-Za-z0-9_. -]+\.bin$', caseSensitive: false)
+            .hasMatch(artifactName)) {
+      return false;
+    }
+    final downloadUrl = raw['download_url'];
+    if (downloadUrl is! String || !downloadUrl.startsWith('/v1/download/')) {
+      return false;
+    }
+    return true;
   }
 }
 

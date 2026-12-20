@@ -1,8 +1,10 @@
 # DualCore Connect contract (v4.0 implementation)
 
 This document is the shared contract between the DualCore Connect companion app,
-the read-only Full Library service and LauncherOS V2. Every JSON file below has a
-`schema_version` field. Version 1 is the only accepted version in this build.
+the read-only Full Library service and LauncherOS V2. Catalogue API JSON files
+carry `schema_version`; version 1 is the only accepted version in this build.
+The real R2 bucket pointer and release manifests keep the shapes documented in
+`Real bucket layout` below.
 
 ## Names and bundle set
 
@@ -28,11 +30,81 @@ The mock Full Library also has optional builds from the repository's top-level
 DevOS, HackOS, LinkOS, MapOS, MediaOS, MinimalOS, NavOS, NocturneOS, PomoOS,
 SignalOS, StudyOS, TextOS, VaultOS and WeatherOS.
 
-The real catalogue Worker must use `Full Library/` at the bucket root, beside
-`Stable/` and `Experimental/`. LauncherOS keeps using `Stable/` only. The app
-never requests `Stable/` or `Experimental/`.
+## Real bucket layout
 
-## Catalogue API (mock and future Worker)
+The real bucket is `dualcore-releases` with public access on. Its public address
+is `https://pub-b1a9a53c99d940cd9b5f760df44239cf.r2.dev`. The catalogue Worker
+reads the same objects through the `RELEASES` R2 binding; it never fetches the
+public URL.
+
+| Path | Purpose |
+| --- | --- |
+| `DualCore/Latest/stable.json` | Stable pointer. `{ "channel", "latest_release", "release_path" }`. |
+| `DualCore/Latest/experimental.json` | Experimental pointer, same shape. Never listed to normal users. |
+| `DualCore/Releases/Stable/<os_id>/` | Shipped release folder; contains `release.json` and its binaries. |
+| `DualCore/Releases/Experimental/<os_id>/` | Test release folder; never served by the public catalogue routes. |
+| `Full Library/<os_id>/` | Optional OS pack folder with the same `release.json` shape inside. |
+
+Real stable pointer (`DualCore/Latest/stable.json`, 141 bytes):
+
+```json
+{
+  "channel": "stable",
+  "latest_release": "DualCore 1.0.1",
+  "release_path": "DualCore/Releases/Stable/DualCore 1.0.1/release.json"
+}
+```
+
+Real experimental pointer (`DualCore/Latest/experimental.json`, 135 bytes):
+
+```json
+{
+  "channel": "experimental",
+  "latest_release": "X-001",
+  "release_path": "DualCore/Releases/Experimental/X-001/release.json"
+}
+```
+
+Real release manifest (`DualCore/Releases/Stable/DualCore 1.0.1/release.json`):
+
+```json
+{
+  "release": "DualCore 1.0.1",
+  "channel": "stable",
+  "notes": "FusionOS 1.0.1 as a LauncherOS module",
+  "files": [
+    {
+      "filename": "FusionOS.bin",
+      "type": "module",
+      "component": "FusionOS",
+      "version": "1.0.1",
+      "destination": "/WATCH/bin/FusionOS.bin",
+      "sha256": "477c84e6d1a51c3e26e367df0aff5139bbcb583f45fa2cfc3303cf6c3f32ad34",
+      "size": 1587680,
+      "url": "FusionOS.bin",
+      "required": true
+    }
+  ]
+}
+```
+
+`url` is relative to the folder that holds `release.json`, so the real file is
+`DualCore/Releases/Stable/DualCore 1.0.1/FusionOS.bin`. The manifest has no
+Ed25519 signature and no `device_profiles`; the Worker maps it to the catalogue
+entry contract below. Stable entries follow `DualCore/Latest/stable.json` only.
+Optional OS packs are found under `Full Library/` by looking for `release.json`
+files and use the same manifest shape. `Full Library/` is empty at the moment.
+
+The current experimental pointer names `X-001`, but
+`DualCore/Releases/Experimental/X-001/release.json` returns 404. The Worker
+treats Experimental as unavailable (`channels.experimental.available: false`)
+without failing the stable library. Experimental files are never included in
+`/v1/library` or served by `/v1/download/...`.
+
+LauncherOS keeps using `Stable/` only. The app never requests `Stable/` or
+`Experimental/`; it reads the Worker API below.
+
+## Catalogue API (mock and CatalogueWorker)
 
 Base URL is one setting: `CATALOG_BASE_URL`. The default is the local mock
 service at `http://localhost:8787`.
@@ -45,11 +117,22 @@ service at `http://localhost:8787`.
 
 Catalogue response:
 
+The real Worker is in `CatalogueWorker/`. It reads only the `RELEASES` R2
+binding and returns ETags. The local mock serves the same routes with signed
+development fixtures.
+
 ```json
 {
   "schema_version": 1,
-  "revision": 1,
-  "generated_at": "2026-12-20T00:00:00Z",
+  "source": "dualcore-bucket",
+  "revision": 123456789,
+  "generated_at": "2026-12-18T14:35:12Z",
+  "stable_release": "DualCore 1.0.1",
+  "channels": {
+    "stable": { "available": true, "release": "DualCore 1.0.1" },
+    "experimental": { "available": false, "release": "X-001", "reason": "release manifest not found" }
+  },
+  "warnings": [],
   "entries": []
 }
 ```
@@ -62,17 +145,21 @@ Entry fields:
 | `channel`, `published` | Must both be `stable` and `true` to appear. |
 | `device_profiles` | Compatibility list, for example `["dc-v1"]`. |
 | `min_launcher` | Oldest LauncherOS version that can commit the package. |
-| `artifact`, `artifact_name` | Object key under `Full Library/` and safe SD file name ending in `.bin`. |
-| `sha256`, `size_bytes` | Binary identity. |
+| `artifact`, `artifact_name` | Resolved R2 object key under `DualCore/Releases/Stable/` or `Full Library/`, and safe SD file name ending in `.bin`. |
+| `sha256`, `size_bytes` | Binary identity. The app and watch check it before commit. |
 | `category`, `description`, `release_notes` | Library and detail text. |
 | `features`, `requirements`, `permissions` | Detail lists. |
-| `signature` | Base64 Ed25519 signature over the canonical entry. |
+| `signature` | Base64 Ed25519 signature over the canonical entry. Present on signed mock entries; absent on bucket-derived entries. |
+| `source` | `dualcore-bucket` on entries built by `CatalogueWorker` from the real release manifests. |
 | `download_url` | Resolved by the app from the base URL. It is not signed. |
 
 The signature covers the entry without `signature` and without `download_url`.
 Canonical JSON sorts object keys and keeps array order. The development public
 key is in `docs/signing-public-key.pem`. The development private key is only in
 `CompanionApp/test/fixtures/` and is never in the app, the watch code or `docs/`.
+For `source: dualcore-bucket` entries the app validates the stable fields, safe
+bucket path, artifact name, SHA-256 format and size instead of an Ed25519
+signature. It still checks the downloaded package SHA-256 before install.
 
 ## Install request contract
 

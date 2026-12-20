@@ -121,6 +121,12 @@ class CatalogueEntry {
 
   bool get isStable => channel == 'stable' && published;
 
+  bool get isBucketSourced => raw['source'] == 'dualcore-bucket';
+
+  String get verificationLabel => isBucketSourced
+      ? 'Bucket manifest · SHA-256 checked'
+      : 'Verified Ed25519 metadata';
+
   bool get supportsV1 => isCompatible(AppConfig.deviceProfile);
 
   /// The raw object without fields that are not part of the signed metadata.
