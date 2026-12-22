@@ -293,6 +293,9 @@
 #include <SD_MMC.h>
 #include <Wire.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <mbedtls/sha256.h>
 #include <Preferences.h>
 #include <time.h>
 #include <sys/time.h>
@@ -428,6 +431,14 @@ struct BootRec {
     String   path;
 };
 
+// Watch-face types named in the inlined watch_face.h signatures.  The Arduino
+// builder splices its generated prototypes in above the first function
+// definition, so these forward declarations must sit this early.
+struct WfJson;
+struct WfLayer;
+struct WfFace;
+struct WbMusicState;
+
 // v1.6 power states.  Declared here -- above the first function definition --
 // because the Arduino builder injects generated prototypes at that point, and
 // any prototype that mentions PmState has to see this enum first.
@@ -528,9 +539,13 @@ static void launcher_style_save();
 static void rebuild_all_screens_and_reload(int keep_current);
 static void populate_apps_coverflow(lv_obj_t *parent);
 static void populate_apps_grid(lv_obj_t *parent);
-static void card_toggle(lv_obj_t *parent, const char *title,
-                        const char *subtitle, bool initial,
-                        lv_event_cb_t cb);
+static void cards_on_hints_cb(lv_event_t *e);
+static const char *wb_scr_name();
+static bool wb_status_fill(char *buf, size_t n);
+static bool wb_face_commit(const uint8_t *buf, size_t len, char *id_out, size_t id_n, char *err, size_t errn);
+static lv_obj_t *card_toggle(lv_obj_t *parent, const char *title,
+                             const char *subtitle, bool initial,
+                             lv_event_cb_t cb);
 static void card_slider(lv_obj_t *parent, const char *title,
                         const char *subtitle, int lo, int hi, int val,
                         lv_event_cb_t cb);
@@ -559,6 +574,11 @@ static void cards_factory_reset_cb(lv_event_t *e);
 static void cards_deep_sleep_cb(lv_event_t *e);
 static void cards_reconnect_wifi_cb(lv_event_t *e);
 static void cards_resync_sd_cb(lv_event_t *e);          // v2.8 remount + rescan
+static void cards_open_update_cb(lv_event_t *e);        // Stable update check over WiFi
+static void cards_on_night_upd_cb(lv_event_t *e);       // Silent Night Check toggle
+static void cards_on_upd_days_cb(lv_event_t *e);        // Silent Night Check day gap
+static bool upd_night_on();
+static int  upd_days_index();
 static void ptt_flash(const String &msg, uint32_t holdMs);   // toast, defined below
 static bool sd_mount();                                 // v2.8, defined above setup()
 static void sd_sleep(const char *why);                  // v2.13d, defined below
@@ -901,7 +921,8 @@ static bool    g_sd_ok = false;
 // while wiring the card rows, and that runs BEFORE the callbacks appear
 // in the translation unit.
 static bool g_wifi_toggle    = true;    // WiFi manager is on by default (12 h resync)
-static bool g_ble_toggle     = false;   // BT is stopped in setup() -- default OFF
+static bool g_ble_toggle     = false;   // BLE starts only from Settings > Bluetooth (off at boot)
+static lv_obj_t *g_ble_switch = nullptr; // Settings Bluetooth switch (for auto-off)
 static bool g_haptics_toggle = true;    // Placeholder -- board has no vibe motor exposed
 
 // ---- swipe queue ----------------------------------------------------------
@@ -1840,21 +1861,54 @@ static lv_img_dsc_t g_face_img_dsc = { };
 static uint8_t     *g_face_pixels  = nullptr;
 static size_t       g_face_alloc   = 0;
 
+// Photos live in /WATCH/Photos/<name>.bin (410x502 RGB565 LE raw).  The name
+// order comes from index.txt when present, else from the folder listing.  The
+// old /WATCH/PHOTOS folder is still read as a fallback.
 static void scan_photos() {
     g_photo_count = 0;
-    File dir = SD_MMC.open("/WATCH/PHOTOS");
-    if (!dir || !dir.isDirectory()) return;
+    const char *base = "/WATCH/Photos";
+    File dir = SD_MMC.open(base);
+    if (!dir || !dir.isDirectory()) {
+        if (dir) dir.close();
+        base = "/WATCH/PHOTOS";
+        dir = SD_MMC.open(base);
+        if (!dir || !dir.isDirectory()) { if (dir) dir.close(); return; }
+    }
+    // 1) index.txt (one name per line)
+    File ix = SD_MMC.open((String(base) + "/index.txt").c_str(), FILE_READ);
+    if (ix && !ix.isDirectory()) {
+        while (ix.available() && g_photo_count < MAX_PHOTOS) {
+            String n = ix.readStringUntil('\n');
+            n.trim();
+            int s = n.lastIndexOf('/'); if (s >= 0) n = n.substring(s + 1);
+            String lo = n; lo.toLowerCase();
+            if (!(lo.endsWith(".bin") || lo.endsWith(".raw"))) continue;
+            String full = String(base) + "/" + n;
+            File f = SD_MMC.open(full.c_str());
+            if (f && !f.isDirectory()) g_photos[g_photo_count++] = full;
+            if (f) f.close();
+        }
+    }
+    if (ix) ix.close();
+    // 2) scan the folder too: photos sent over BLE have no index entry yet
     File f = dir.openNextFile();
     while (f && g_photo_count < MAX_PHOTOS) {
         if (!f.isDirectory()) {
             String n = f.name();
             int s = n.lastIndexOf('/'); if (s >= 0) n = n.substring(s+1);
             String lo = n; lo.toLowerCase();
-            if (lo.endsWith(".raw") || lo.endsWith(".bin"))
-                g_photos[g_photo_count++] = String("/WATCH/PHOTOS/") + n;
+            if (lo.endsWith(".raw") || lo.endsWith(".bin")) {
+                String full = String(base) + "/" + n;
+                bool have = false;
+                for (int i = 0; i < g_photo_count; i++) if (g_photos[i].equalsIgnoreCase(full)) { have = true; break; }
+                if (!have) g_photos[g_photo_count++] = full;
+            }
         }
+        f.close();
         f = dir.openNextFile();
     }
+    if (f) f.close();
+    dir.close();
 }
 static bool load_photo(int idx) {
     if (!g_photo_count) return false;
@@ -1902,7 +1956,9 @@ static bool load_photo(int idx) {
 #define SCREEN_APPS     1
 #define SCREEN_SETTINGS 2
 #define SCREEN_BATTERY  3
-#define NUM_SCREENS     4
+#define SCREEN_FACES    4     // custom faces list (Settings > Watch Faces)
+#define SCREEN_PHOTOS   5     // photo background list (Settings > Photos)
+#define NUM_SCREENS     6
 
 static lv_obj_t *screens[NUM_SCREENS] = { nullptr };
 static int        current_screen = SCREEN_FACE;
@@ -1914,9 +1970,16 @@ static uint32_t   last_nav_ms = 0;
 //   * 120 ms cross-fade reads as "instant + smooth" -- _NONE is jarring,
 //     a slide is too slow.
 static void goto_screen(int s) {
-    // 1) wrap index BEFORE any equality check (fixes edge transitions)
-    while (s < 0)            s += NUM_SCREENS;
-    while (s >= NUM_SCREENS) s -= NUM_SCREENS;
+    // 1) wrap index BEFORE any equality check (fixes edge transitions).
+    //    Only the four main tabs cycle.  Watch Faces (SCREEN_FACES) opens
+    //    from Settings and has a Settings back arrow; Photos (SCREEN_PHOTOS)
+    //    is not used (Settings > Wallpaper is the photo picker).
+    if (s <= SCREEN_BATTERY) {
+        while (s < 0)               s += (SCREEN_BATTERY + 1);
+        while (s > SCREEN_BATTERY)  s -= (SCREEN_BATTERY + 1);
+    } else if (s != SCREEN_FACES && s != SCREEN_PHOTOS) {
+        return;
+    }
 
     // 2) same-screen guard now operates on the normalised index
     if (s == current_screen) return;
@@ -1930,6 +1993,2817 @@ static void goto_screen(int s) {
     lv_scr_load_anim(screens[s], LV_SCR_LOAD_ANIM_FADE_ON,
                      SCREEN_SWITCH_ANIM_MS, 0, false);
 }
+
+// ---- custom faces / fonts / photos from SD (watch_face.h, inlined) --------
+// ============================================================================
+//  watch_face.h -- custom watch faces, fonts and photos from the SD card
+// ----------------------------------------------------------------------------
+//  Included by LauncherOS.ino just before the watch-face widget code.  This
+//  file only adds things; it does not touch the built-in face.  When no custom
+//  face is active the built-in face is drawn exactly as before.
+//
+//  SD layout
+//    /WATCH/faces/<face_id>/face.json   + image assets beside it
+//    /WATCH/fonts/<font_id>_<size>.bin  LVGL v8 binary fonts (ASCII 0x20-0x7E)
+//    /WATCH/Photos/<name>.bin           410x502 RGB565 LE raw, 411640 bytes
+//    /WATCH/Photos/index.txt            optional list of names, one per line
+//
+//  NVS: namespace "dcw", key "face_id".  "" or missing = built-in face.
+//  Steps come from NVS "sportos"/"dstep" (read only, written by SportOS).
+//  Heart rate has no source in this firmware, so it always shows "--".
+//
+//  NOTE: the brace character literals are written as '\x7b' and '\x7d' on
+//  purpose.  The Arduino builder counts raw braces in the .ino text to find
+//  C-linkage blocks, and a '\x7b' literal in this file makes that count
+//  drift while the file is inlined into LauncherOS.ino.  Keep them escaped.
+// ============================================================================
+#ifndef WATCH_FACE_H
+#define WATCH_FACE_H
+
+static void build_screen_face();          // defined after this header
+static String wp_display_name(int i);     // defined later in LauncherOS.ino
+
+#define WF_MAX_FACES    16
+#define WF_MAX_LAYERS   32
+#define WF_MAX_FONT_SLOTS 12
+#define WF_FONT_SIZES   8
+static const uint16_t kWfFontSizes[WF_FONT_SIZES] = { 12, 14, 16, 18, 20, 22, 28, 48 };
+
+// ---- layer types -----------------------------------------------------------
+enum WfLayerType {
+    WF_L_TIME = 0, WF_L_DATE, WF_L_DAY, WF_L_STEPS, WF_L_BATTERY,
+    WF_L_HEART, WF_L_TEXT, WF_L_IMAGE
+};
+enum WfBgType { WF_BG_COLOR = 0, WF_BG_IMAGE, WF_BG_PHOTO };
+enum WfAlign { WF_AL_LEFT = 0, WF_AL_CENTER, WF_AL_RIGHT };
+
+struct WfLayer {
+    uint8_t  type;
+    int16_t  x, y;
+    uint16_t size;
+    uint32_t color;
+    uint8_t  opacity;
+    uint8_t  align;
+    uint8_t  format;          // time: 12 or 24 (0 = follow the 12/24h setting)
+    char     font[24];
+    char     text[96];
+    char     file[48];
+};
+
+struct WfFace {
+    char     id[40];
+    char     name[64];
+    char     author[48];
+    uint8_t  bg_type;
+    uint32_t bg_color;
+    char     bg_file[48];
+    int      nlayers;
+    WfLayer  layers[WF_MAX_LAYERS];
+};
+
+// ---- small JSON reader -----------------------------------------------------
+struct WfJson {
+    const char *p;
+    const char *end;
+
+    void ws() {
+        while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
+    }
+    bool peek(char c) { ws(); return p < end && *p == c; }
+    bool eat(char c)  { ws(); if (p < end && *p == c) { p++; return true; } return false; }
+
+    static int hexv(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    // Parse a string.  Bytes are copied as-is; \\uXXXX becomes '?' unless it is
+    // plain ASCII, which is enough for names and fixed text.
+    bool str(char *out, size_t n) {
+        ws();
+        if (p >= end || *p != '"') return false;
+        p++;
+        size_t o = 0;
+        while (p < end) {
+            char c = *p++;
+            if (c == '"') { if (out && n) out[o < n ? o : n - 1] = 0; return true; }
+            if (c == '\\') {
+                if (p >= end) return false;
+                char e = *p++;
+                if (e == 'n') c = '\n';
+                else if (e == 't') c = '\t';
+                else if (e == 'r') c = '\r';
+                else if (e == 'b' || e == 'f') c = ' ';
+                else if (e == 'u') {
+                    if (p + 4 > end) return false;
+                    int h0 = hexv(p[0]), h1 = hexv(p[1]), h2 = hexv(p[2]), h3 = hexv(p[3]);
+                    p += 4;
+                    int cp = (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) ? 0x3F
+                             : ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    c = (cp >= 0x20 && cp < 0x7F) ? (char)cp : '?';
+                } else c = e;
+            }
+            if (out && o + 1 < n) out[o++] = c;
+        }
+        return false;
+    }
+
+    bool num(double &v) {
+        ws();
+        char buf[32];
+        size_t o = 0;
+        if (p < end && (*p == '-' || *p == '+')) { buf[o++] = *p++; }
+        while (p < end && o + 1 < sizeof(buf) &&
+               ((*p >= '0' && *p <= '9') || *p == '.' || *p == 'e' || *p == 'E' ||
+                *p == '+' || *p == '-')) {
+            if ((*p == '+' || *p == '-') && o > 0 && buf[o - 1] != 'e' && buf[o - 1] != 'E') break;
+            buf[o++] = *p++;
+        }
+        buf[o] = 0;
+        if (!o) return false;
+        v = atof(buf);
+        return true;
+    }
+
+    bool literal(const char *lit) {
+        ws();
+        size_t n = strlen(lit);
+        if ((size_t)(end - p) < n || strncmp(p, lit, n) != 0) return false;
+        p += n;
+        return true;
+    }
+
+    // Skip one JSON value (used for keys the firmware does not know).
+    bool skip(int depth = 0) {
+        if (depth > 8) return false;
+        ws();
+        if (p >= end) return false;
+        char c = *p;
+        if (c == '"') { char tmp[2]; return str(tmp, sizeof(tmp)); }   // may be long; see below
+        if (c == '\x7b' || c == '[') {
+            char close = (c == '\x7b') ? '\x7d' : ']';
+            p++;
+            ws();
+            if (p < end && *p == close) { p++; return true; }
+            while (p < end) {
+                if (close == '\x7d') {
+                    char k[2];
+                    if (!str(k, sizeof(k))) return false;
+                }
+                if (!skip(depth + 1)) return false;
+                ws();
+                if (p < end && *p == ',') { p++; continue; }
+                if (p < end && *p == close) { p++; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (literal("true") || literal("false") || literal("null")) return true;
+        double d;
+        return num(d);
+    }
+};
+
+// Skip a (possibly long) string body without copying it.
+static bool wf_json_skip_string(WfJson &j) {
+    j.ws();
+    if (j.p >= j.end || *j.p != '"') return false;
+    j.p++;
+    while (j.p < j.end) {
+        char c = *j.p++;
+        if (c == '\\') { if (j.p >= j.end) return false; j.p++; continue; }
+        if (c == '"') return true;
+    }
+    return false;
+}
+
+// ---- name / colour helpers -------------------------------------------------
+static bool wf_safe_token(const char *in, char *out, size_t n, bool lower) {
+    if (!in || !in[0]) return false;
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 1 < n; i++) {
+        char c = in[i];
+        if (lower && c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+        if (c == '.' && in[i + 1] == '.') return false;
+        out[o++] = c;
+    }
+    out[o] = 0;
+    return o > 0 && in[o] == 0;
+}
+
+static uint32_t wf_parse_color_text(const char *s, uint32_t def) {
+    if (!s) return def;
+    if (*s == '#') s++;
+    else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    uint32_t v = 0;
+    int n = 0;
+    for (; s[n]; n++) {
+        int h = WfJson::hexv(s[n]);
+        if (h < 0) return def;
+        v = (v << 4) | (uint32_t)h;
+    }
+    return n == 6 ? v : def;
+}
+
+// ---- face.json parser ------------------------------------------------------
+static bool wf_parse_layer(WfJson &j, WfLayer &L) {
+    memset(&L, 0, sizeof(L));
+    L.size = 18; L.color = 0xFFFFFF; L.opacity = 255; L.align = WF_AL_LEFT;
+    strcpy(L.font, "default");
+    if (!j.eat('\x7b')) return false;
+    if (j.eat('\x7d')) return true;
+    while (j.p < j.end) {
+        char key[20];
+        if (!j.str(key, sizeof(key))) return false;
+        if (!j.eat(':')) return false;
+        double d = 0;
+        if (!strcmp(key, "type")) {
+            char t[16];
+            if (!j.str(t, sizeof(t))) return false;
+            if      (!strcmp(t, "time"))    L.type = WF_L_TIME;
+            else if (!strcmp(t, "date"))    L.type = WF_L_DATE;
+            else if (!strcmp(t, "day"))     L.type = WF_L_DAY;
+            else if (!strcmp(t, "steps"))   L.type = WF_L_STEPS;
+            else if (!strcmp(t, "battery")) L.type = WF_L_BATTERY;
+            else if (!strcmp(t, "heart"))   L.type = WF_L_HEART;
+            else if (!strcmp(t, "text"))    L.type = WF_L_TEXT;
+            else if (!strcmp(t, "image"))   L.type = WF_L_IMAGE;
+            else return false;                              // unknown layer: skip it
+        }
+        else if (!strcmp(key, "x"))      { if (!j.num(d)) return false; L.x = (int16_t)constrain((long)lround(d), -2000, 2000); }
+        else if (!strcmp(key, "y"))      { if (!j.num(d)) return false; L.y = (int16_t)constrain((long)lround(d), -1000, 2000); }
+        else if (!strcmp(key, "size"))   { if (!j.num(d)) return false; L.size = (uint16_t)constrain((long)lround(d), 8, 96); }
+        else if (!strcmp(key, "opacity")){ if (!j.num(d)) return false; L.opacity = (uint8_t)constrain((long)lround(d), 0, 255); }
+        else if (!strcmp(key, "format")) { if (!j.num(d)) return false; L.format = ((int)lround(d) == 12) ? 12 : 24; }
+        else if (!strcmp(key, "color")) {
+            if (j.peek('"')) {
+                char c[16];
+                if (!j.str(c, sizeof(c))) return false;
+                L.color = wf_parse_color_text(c, 0xFFFFFF);
+            } else if (j.num(d)) {
+                L.color = (uint32_t)d & 0xFFFFFF;
+            } else return false;
+        }
+        else if (!strcmp(key, "font")) {
+            char f[24];
+            if (!j.str(f, sizeof(f))) return false;
+            if (!wf_safe_token(f, L.font, sizeof(L.font), true)) strcpy(L.font, "default");
+        }
+        else if (!strcmp(key, "align")) {
+            char a[12];
+            if (!j.str(a, sizeof(a))) return false;
+            L.align = !strcmp(a, "center") ? WF_AL_CENTER : !strcmp(a, "right") ? WF_AL_RIGHT : WF_AL_LEFT;
+        }
+        else if (!strcmp(key, "text")) {
+            if (!j.str(L.text, sizeof(L.text))) return false;
+        }
+        else if (!strcmp(key, "file")) {
+            char f[48];
+            if (!j.str(f, sizeof(f))) return false;
+            if (!wf_safe_token(f, L.file, sizeof(L.file), false)) L.file[0] = 0;
+        }
+        else {
+            if (j.peek('"')) { if (!wf_json_skip_string(j)) return false; }
+            else if (!j.skip()) return false;
+        }
+        if (j.eat(',')) continue;
+        if (j.eat('\x7d')) return true;
+        return false;
+    }
+    return false;
+}
+
+static bool wf_parse_face(const String &json, WfFace &f, String &err) {
+    memset(&f, 0, sizeof(f));
+    f.bg_color = 0x05060A;
+    WfJson j;
+    j.p = json.c_str();
+    j.end = j.p + json.length();
+    if (!j.eat('\x7b')) { err = "not a JSON object"; return false; }
+    if (j.eat('\x7d')) { err = "empty object"; return false; }
+    while (j.p < j.end) {
+        char key[20];
+        if (!j.str(key, sizeof(key))) { err = "bad key"; return false; }
+        if (!j.eat(':')) { err = "missing ':'"; return false; }
+        double d = 0;
+        if (!strcmp(key, "schema")) {
+            if (!j.num(d)) { err = "schema is not a number"; return false; }
+            if ((int)lround(d) != 1) { err = "unsupported schema"; return false; }
+        }
+        else if (!strcmp(key, "id")) {
+            char t[40];
+            if (j.str(t, sizeof(t)) && wf_safe_token(t, f.id, sizeof(f.id), true)) { /* ok */ }
+        }
+        else if (!strcmp(key, "name")) {
+            if (!j.str(f.name, sizeof(f.name))) { err = "bad name"; return false; }
+        }
+        else if (!strcmp(key, "author")) {
+            if (!j.str(f.author, sizeof(f.author))) { err = "bad author"; return false; }
+        }
+        else if (!strcmp(key, "background")) {
+            if (!j.eat('\x7b')) { err = "background is not an object"; return false; }
+            if (!j.eat('\x7d')) {
+                while (j.p < j.end) {
+                    char bk[16];
+                    if (!j.str(bk, sizeof(bk))) { err = "bad background key"; return false; }
+                    if (!j.eat(':')) { err = "missing ':'"; return false; }
+                    if (!strcmp(bk, "type")) {
+                        char t[12];
+                        if (!j.str(t, sizeof(t))) { err = "bad background type"; return false; }
+                        f.bg_type = !strcmp(t, "image") ? WF_BG_IMAGE
+                                  : !strcmp(t, "photo") ? WF_BG_PHOTO : WF_BG_COLOR;
+                    } else if (!strcmp(bk, "color")) {
+                        if (j.peek('"')) {
+                            char c[16];
+                            if (!j.str(c, sizeof(c))) { err = "bad colour"; return false; }
+                            f.bg_color = wf_parse_color_text(c, 0x05060A);
+                        } else if (j.num(d)) f.bg_color = (uint32_t)d & 0xFFFFFF;
+                        else { err = "bad colour"; return false; }
+                    } else if (!strcmp(bk, "file")) {
+                        char t[48];
+                        if (j.str(t, sizeof(t)) && wf_safe_token(t, f.bg_file, sizeof(f.bg_file), false)) { /* ok */ }
+                    } else {
+                        if (j.peek('"')) { if (!wf_json_skip_string(j)) { err = "bad background"; return false; } }
+                        else if (!j.skip()) { err = "bad background"; return false; }
+                    }
+                    if (j.eat(',')) continue;
+                    if (j.eat('\x7d')) break;
+                    err = "bad background object";
+                    return false;
+                }
+            }
+        }
+        else if (!strcmp(key, "layers")) {
+            if (!j.eat('[')) { err = "layers is not a list"; return false; }
+            if (!j.eat(']')) {
+                while (j.p < j.end) {
+                    WfLayer L;
+                    WfJson save = j;
+                    bool ok = wf_parse_layer(j, L);
+                    if (!ok) {
+                        // unknown layer type or bad layer: skip this layer
+                        j = save;
+                        if (!j.skip()) { err = "bad layer"; return false; }
+                    } else if (f.nlayers < WF_MAX_LAYERS) {
+                        f.layers[f.nlayers++] = L;
+                    }
+                    if (j.eat(',')) continue;
+                    if (j.eat(']')) break;
+                    err = "bad layers list";
+                    return false;
+                }
+            }
+        }
+        else {
+            if (j.peek('"')) { if (!wf_json_skip_string(j)) { err = "bad field"; return false; } }
+            else if (!j.skip()) { err = "bad field"; return false; }
+        }
+        if (j.eat(',')) continue;
+        if (j.eat('\x7d')) break;
+        err = "bad object";
+        return false;
+    }
+    if (!f.name[0]) { err = "missing name"; return false; }
+    if (!f.author[0]) strcpy(f.author, "Unknown");
+    if (f.bg_type == WF_BG_IMAGE && !f.bg_file[0]) f.bg_type = WF_BG_COLOR;
+    if (f.bg_type == WF_BG_PHOTO && !f.bg_file[0]) f.bg_type = WF_BG_COLOR;
+    return true;
+}
+
+// ---- state -----------------------------------------------------------------
+static String  g_wf_ids[WF_MAX_FACES];
+static int     g_wf_id_count = 0;
+static String  g_wf_active_id;          // "" = built-in
+static bool    g_wf_custom_ok = false;  // active face parsed and ready
+static WfFace  g_wf_face;
+
+struct WfFontSlot { char key[40]; lv_font_t *font; };
+static WfFontSlot g_wf_font_slots[WF_MAX_FONT_SLOTS];
+static int        g_wf_font_used = 0;
+
+struct WfImgSlot { uint8_t *buf; lv_img_dsc_t dsc; };
+static WfImgSlot g_wf_imgs[WF_MAX_LAYERS];
+static int       g_wf_img_count = 0;
+
+struct WfLayerUi {
+    lv_obj_t *obj;
+    char      last[96];
+};
+static WfLayerUi g_wf_ui[WF_MAX_LAYERS];
+static lv_obj_t *g_wf_bg_img = nullptr;
+
+// Faces screen rows (kept so the active marker can be updated in place).
+static lv_obj_t *g_wf_row_obj[WF_MAX_FACES];
+static int       g_wf_row_idx[WF_MAX_FACES];   // -1 = built-in row, else index in g_wf_ids
+static int       g_wf_row_count = 0;
+static lv_obj_t *g_wf_faces_screen = nullptr;
+
+// Photos screen rows.
+static lv_obj_t *g_wf_photo_row[MAX_PHOTOS];
+
+// ---- LVGL file system driver on SD ('S:/WATCH/...') ------------------------
+static bool wf_fs_ready(lv_fs_drv_t *) { return g_sd_ok; }
+
+static void *wf_fs_open(lv_fs_drv_t *, const char *path, lv_fs_mode_t mode) {
+    if (mode != LV_FS_MODE_RD) return nullptr;
+    File *f = new File();
+    if (!f) return nullptr;
+    *f = SD_MMC.open(path, FILE_READ);
+    if (!*f || f->isDirectory()) { f->close(); delete f; return nullptr; }
+    return f;
+}
+static lv_fs_res_t wf_fs_close(lv_fs_drv_t *, void *file_p) {
+    File *f = (File *)file_p;
+    if (!f) return LV_FS_RES_OK;
+    f->close();
+    delete f;
+    return LV_FS_RES_OK;
+}
+static lv_fs_res_t wf_fs_read(lv_fs_drv_t *, void *file_p, void *buf, uint32_t btr, uint32_t *br) {
+    if (br) *br = 0;
+    File *f = (File *)file_p;
+    if (!f) return LV_FS_RES_UNKNOWN;
+    size_t got = f->read((uint8_t *)buf, btr);
+    if (br) *br = (uint32_t)got;
+    return LV_FS_RES_OK;
+}
+static lv_fs_res_t wf_fs_write(lv_fs_drv_t *, void *, const void *, uint32_t, uint32_t *bw) {
+    if (bw) *bw = 0;
+    return LV_FS_RES_NOT_IMP;
+}
+static lv_fs_res_t wf_fs_seek(lv_fs_drv_t *, void *file_p, uint32_t pos, lv_fs_whence_t whence) {
+    File *f = (File *)file_p;
+    if (!f) return LV_FS_RES_UNKNOWN;
+    bool ok = false;
+    if (whence == LV_FS_SEEK_SET) ok = f->seek(pos);
+    else if (whence == LV_FS_SEEK_CUR) ok = f->seek(f->position() + pos);
+    else ok = f->seek(f->size() + (int32_t)pos);
+    return ok ? LV_FS_RES_OK : LV_FS_RES_UNKNOWN;
+}
+static lv_fs_res_t wf_fs_tell(lv_fs_drv_t *, void *file_p, uint32_t *pos_p) {
+    File *f = (File *)file_p;
+    if (!f) return LV_FS_RES_UNKNOWN;
+    if (pos_p) *pos_p = (uint32_t)f->position();
+    return LV_FS_RES_OK;
+}
+
+static void wf_fs_register() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    static lv_fs_drv_t drv;
+    lv_fs_drv_init(&drv);
+    drv.letter      = 'S';
+    drv.cache_size  = 0;
+    drv.ready_cb    = wf_fs_ready;
+    drv.open_cb     = wf_fs_open;
+    drv.close_cb    = wf_fs_close;
+    drv.read_cb     = wf_fs_read;
+    drv.write_cb    = wf_fs_write;
+    drv.seek_cb     = wf_fs_seek;
+    drv.tell_cb     = wf_fs_tell;
+    lv_fs_drv_register(&drv);
+}
+
+// ---- fonts -----------------------------------------------------------------
+static const lv_font_t *wf_builtin_font(int size) {
+    int best = 0; int bd = 9999;
+    for (int i = 0; i < WF_FONT_SIZES; i++) {
+        int d = abs((int)kWfFontSizes[i] - size);
+        if (d < bd) { bd = d; best = i; }
+    }
+    switch (kWfFontSizes[best]) {
+        case 12: return &lv_font_montserrat_12;
+        case 14: return &lv_font_montserrat_14;
+        case 16: return &lv_font_montserrat_16;
+        case 18: return &lv_font_montserrat_18;
+        case 20: return &lv_font_montserrat_20;
+        case 22: return &lv_font_montserrat_22;
+        case 28: return &lv_font_montserrat_28;
+        default: return &lv_font_montserrat_48;
+    }
+}
+
+static void wf_free_fonts() {
+    for (int i = 0; i < g_wf_font_used; i++) {
+        if (g_wf_font_slots[i].font) lv_font_free(g_wf_font_slots[i].font);
+        g_wf_font_slots[i].font = nullptr;
+    }
+    g_wf_font_used = 0;
+}
+
+// Font for a layer.  Tries /WATCH/fonts/<id>_<size>.bin, then the other sizes
+// of the same font, then the built-in Montserrat (nearest size).
+// A deleted or missing font therefore falls back to the default.  Never fails.
+static const lv_font_t *wf_get_font(const char *id, int size) {
+    if (id && id[0] && strcmp(id, "default") != 0 && g_sd_ok) {
+        // nearest size first, then the rest
+        int order[WF_FONT_SIZES];
+        for (int i = 0; i < WF_FONT_SIZES; i++) order[i] = i;
+        for (int a = 0; a < WF_FONT_SIZES; a++)
+            for (int b = a + 1; b < WF_FONT_SIZES; b++)
+                if (abs((int)kWfFontSizes[order[b]] - size) < abs((int)kWfFontSizes[order[a]] - size)) {
+                    int t = order[a]; order[a] = order[b]; order[b] = t;
+                }
+        for (int k = 0; k < WF_FONT_SIZES; k++) {
+            int sz = kWfFontSizes[order[k]];
+            char key[40];
+            snprintf(key, sizeof(key), "%s:%d", id, sz);
+            for (int i = 0; i < g_wf_font_used; i++) {
+                if (!strcmp(g_wf_font_slots[i].key, key) && g_wf_font_slots[i].font)
+                    return g_wf_font_slots[i].font;
+            }
+            char path[80];
+            snprintf(path, sizeof(path), "S:/WATCH/fonts/%s_%d.bin", id, sz);
+            lv_font_t *lf = lv_font_load(path);
+            if (!lf) continue;
+            if (g_wf_font_used < WF_MAX_FONT_SLOTS) {
+                strncpy(g_wf_font_slots[g_wf_font_used].key, key,
+                        sizeof(g_wf_font_slots[g_wf_font_used].key) - 1);
+                g_wf_font_slots[g_wf_font_used].key[sizeof(g_wf_font_slots[g_wf_font_used].key) - 1] = 0;
+                g_wf_font_slots[g_wf_font_used].font = lf;
+                g_wf_font_used++;
+            }
+            return lf;
+        }
+    }
+    return wf_builtin_font(size);
+}
+
+// ---- SD helpers ------------------------------------------------------------
+static bool wf_read_text(const String &path, String &out) {
+    out = "";
+    File f = SD_MMC.open(path.c_str(), FILE_READ);
+    if (!f) return false;
+    if (f.isDirectory()) { f.close(); return false; }
+    size_t sz = f.size();
+    if (sz > 8192) sz = 8192;
+    out.reserve(sz + 1);
+    uint8_t buf[256];
+    size_t left = sz;
+    while (left > 0) {
+        size_t n = f.read(buf, left > sizeof(buf) ? sizeof(buf) : left);
+        if (!n) break;
+        out.concat((const char *)buf, n);
+        left -= n;
+    }
+    f.close();
+    return out.length() > 0;
+}
+
+static void wf_rm_rf(const String &path, int depth = 0) {
+    if (depth > 4) return;
+    File f = SD_MMC.open(path.c_str());
+    if (!f) return;
+    if (!f.isDirectory()) { f.close(); SD_MMC.remove(path.c_str()); return; }
+    String kids[48];
+    int n = 0;
+    File e = f.openNextFile();
+    while (e && n < 48) {
+        String nm = e.name();
+        int s = nm.lastIndexOf('/');
+        if (s >= 0) nm = nm.substring(s + 1);
+        if (nm.length() && nm != "." && nm != "..") kids[n++] = path + "/" + nm;
+        e.close();
+        e = f.openNextFile();
+    }
+    e.close();
+    f.close();
+    for (int i = 0; i < n; i++) wf_rm_rf(kids[i], depth + 1);
+    SD_MMC.rmdir(path.c_str());
+}
+
+static bool wf_face_folder(const String &id) {
+    char cid[40];
+    if (!wf_safe_token(id.c_str(), cid, sizeof(cid), true)) return false;
+    String p = String("/WATCH/faces/") + cid;
+    File d = SD_MMC.open(p.c_str());
+    bool ok = d && d.isDirectory();
+    if (d) d.close();
+    return ok;
+}
+
+static void wf_scan_faces() {
+    g_wf_id_count = 0;
+    if (!g_sd_ok) return;
+    File dir = SD_MMC.open("/WATCH/faces");
+    if (!dir || !dir.isDirectory()) { if (dir) dir.close(); return; }
+    File e = dir.openNextFile();
+    while (e && g_wf_id_count < WF_MAX_FACES) {
+        if (e.isDirectory()) {
+            String nm = e.name();
+            int s = nm.lastIndexOf('/');
+            if (s >= 0) nm = nm.substring(s + 1);
+            char id[40];
+            if (wf_safe_token(nm.c_str(), id, sizeof(id), true)) {
+                String jp = String("/WATCH/faces/") + id + "/face.json";
+                File jf = SD_MMC.open(jp.c_str());
+                if (jf && !jf.isDirectory()) g_wf_ids[g_wf_id_count++] = String(id);
+                if (jf) jf.close();
+            }
+        }
+        e.close();
+        e = dir.openNextFile();
+    }
+    e.close();
+    dir.close();
+}
+
+static bool wf_face_index(const String &id, int &idx) {
+    for (int i = 0; i < g_wf_id_count; i++) if (g_wf_ids[i] == id) { idx = i; return true; }
+    return false;
+}
+
+// Load /WATCH/faces/<id>/face.json into g_wf_face.  Returns false on any error.
+static bool wf_load_face(const String &id) {
+    char cid[40];
+    if (!wf_safe_token(id.c_str(), cid, sizeof(cid), true)) return false;
+    String json;
+    if (!wf_read_text(String("/WATCH/faces/") + cid + "/face.json", json)) return false;
+    String err;
+    WfFace f;
+    if (!wf_parse_face(json, f, err)) {
+        USBSerial.printf("[wf] face '%s' rejected: %s\n", cid, err.c_str());
+        return false;
+    }
+    if (!f.id[0]) strncpy(f.id, cid, sizeof(f.id) - 1);
+    g_wf_face = f;
+    return true;
+}
+
+// Re-read the active face from NVS + SD.  Missing or broken face -> built-in.
+static void wf_load_active() {
+    g_wf_custom_ok = false;
+    g_prefs.begin("dcw", true);
+    String id = g_prefs.getString("face_id", "");
+    g_prefs.end();
+    id.trim();
+    if (!id.length()) { g_wf_active_id = ""; return; }
+    g_wf_active_id = id;
+    if (!g_sd_ok) return;                       // no card: keep the id, show built-in
+    int idx;
+    if (!wf_face_index(id, idx) || !wf_load_face(id)) {
+        USBSerial.printf("[wf] active face '%s' not usable -> built-in\n", id.c_str());
+        g_wf_active_id = "";
+        g_prefs.begin("dcw", false);
+        g_prefs.putString("face_id", "");
+        g_prefs.end();
+        return;
+    }
+    g_wf_custom_ok = true;
+}
+
+static void wf_set_active(const String &id) {
+    g_prefs.begin("dcw", false);
+    g_prefs.putString("face_id", id);
+    g_prefs.end();
+    wf_load_active();
+}
+
+static bool wf_is_custom_active() { return g_wf_custom_ok && g_wf_active_id.length() > 0; }
+
+// ---- PSRAM buffers ---------------------------------------------------------
+static void wf_free_custom() {
+    for (int i = 0; i < g_wf_img_count; i++) {
+        if (g_wf_imgs[i].buf) heap_caps_free(g_wf_imgs[i].buf);
+        g_wf_imgs[i].buf = nullptr;
+    }
+    g_wf_img_count = 0;
+    wf_free_fonts();
+    memset(g_wf_ui, 0, sizeof(g_wf_ui));
+    g_wf_bg_img = nullptr;
+}
+
+// Load a full-screen 410x502 RGB565 LE raw file into the shared photo buffer.
+static bool wf_load_bg_file(const String &path) {
+    File f = SD_MMC.open(path.c_str(), FILE_READ);
+    if (!f) return false;
+    const size_t need = (size_t)LCD_WIDTH * LCD_HEIGHT * 2;
+    if (!g_face_pixels || g_face_alloc < need) {
+        if (g_face_pixels) heap_caps_free(g_face_pixels);
+        g_face_pixels = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_face_pixels) g_face_pixels = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_8BIT);
+        if (!g_face_pixels) { f.close(); g_face_alloc = 0; return false; }
+        g_face_alloc = need;
+    }
+    memset(g_face_pixels, 0, need);
+    size_t fsize = f.size();
+    if (fsize == need + 4) f.seek(4);
+    f.read(g_face_pixels, need);
+    f.close();
+    g_face_img_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    g_face_img_dsc.header.always_zero = 0;
+    g_face_img_dsc.header.w = LCD_WIDTH;
+    g_face_img_dsc.header.h = LCD_HEIGHT;
+    g_face_img_dsc.data_size = need;
+    g_face_img_dsc.data = g_face_pixels;
+    return true;
+}
+
+// Photo background by name ("beach.bin" in /WATCH/Photos/).  Returns the index
+// in g_photos, or -1 when not found.
+static int wf_photo_index_by_name(const char *file) {
+    if (!file || !file[0]) return -1;
+    for (int i = 0; i < g_photo_count; i++) {
+        String p = g_photos[i];
+        int s = p.lastIndexOf('/');
+        String base = (s >= 0) ? p.substring(s + 1) : p;
+        if (base.equalsIgnoreCase(file)) return i;
+    }
+    return -1;
+}
+
+// ---- background ------------------------------------------------------------
+static void wf_refresh_bg() {
+    if (!g_wf_bg_img) return;
+    if (g_pmQuietFace) { lv_obj_add_flag(g_wf_bg_img, LV_OBJ_FLAG_HIDDEN); g_pmWpDirty = true; return; }
+    bool shown = false;
+    if (g_wf_face.bg_type == WF_BG_IMAGE) {
+        String p = String("/WATCH/faces/") + g_wf_face.id + "/" + g_wf_face.bg_file;
+        if (wf_load_bg_file(p)) {
+            lv_img_set_src(g_wf_bg_img, &g_face_img_dsc);
+            lv_obj_clear_flag(g_wf_bg_img, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_invalidate(g_wf_bg_img);
+            shown = true;
+        }
+    } else if (g_wf_face.bg_type == WF_BG_PHOTO) {
+        int idx = wf_photo_index_by_name(g_wf_face.bg_file);
+        if (idx < 0 && g_photo_count > 0) idx = g_photo_idx;
+        if (idx >= 0 && load_photo(idx)) {
+            lv_img_set_src(g_wf_bg_img, &g_face_img_dsc);
+            lv_obj_clear_flag(g_wf_bg_img, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_invalidate(g_wf_bg_img);
+            shown = true;
+        }
+    }
+    if (!shown) lv_obj_add_flag(g_wf_bg_img, LV_OBJ_FLAG_HIDDEN);
+}
+
+// ---- live values -----------------------------------------------------------
+// Today's step count from SportOS (NVS "sportos"/"dstep", read only).
+// ok=false -> show "--" (SportOS has never run, or the clock is not set).
+static int wf_today_steps(bool &ok) {
+    ok = false;
+    if (!g_ntp_synced) return 0;
+    struct tm tm;
+    if (!getLocalTime(&tm, 5)) return 0;
+    char ymd[12];
+    strftime(ymd, sizeof(ymd), "%Y-%m-%d", &tm);
+    if (!g_prefs.begin("sportos", true)) return 0;
+    String d = g_prefs.getString("dymd", "");
+    int st = g_prefs.getInt("dstep", 0);
+    g_prefs.end();
+    d.trim();
+    if (!d.length()) return 0;              // no SportOS data yet
+    ok = true;
+    if (d != ymd) return 0;                 // stored value is from an older day
+    return st < 0 ? 0 : st;
+}
+
+static void wf_layer_text(WfLayer &L, char *out, size_t n) {
+    struct tm tm;
+    bool have_time = g_ntp_synced && getLocalTime(&tm, 5);
+    switch (L.type) {
+        case WF_L_TIME: {
+            if (!have_time) { snprintf(out, n, "--:--"); return; }
+            int fmt = L.format ? L.format : (g_time_24h ? 24 : 12);
+            strftime(out, n, fmt == 12 ? "%I:%M" : "%H:%M", &tm);
+            return;
+        }
+        case WF_L_DATE:
+            if (!have_time) { snprintf(out, n, "--"); return; }
+            strftime(out, n, "%d %b %Y", &tm);
+            return;
+        case WF_L_DAY:
+            if (!have_time) { snprintf(out, n, "---"); return; }
+            strftime(out, n, "%A", &tm);
+            return;
+        case WF_L_STEPS: {
+            bool ok = false;
+            int st = wf_today_steps(ok);
+            if (!ok) snprintf(out, n, "--");
+            else     snprintf(out, n, "%d", st);
+            return;
+        }
+        case WF_L_BATTERY:
+            if (!g_has_pmu || g_batt_pct < 0) { snprintf(out, n, "--"); return; }
+            snprintf(out, n, "%d%%", (int)g_batt_pct);
+            return;
+        case WF_L_HEART:
+            snprintf(out, n, "--");       // no heart-rate source in this firmware
+            return;
+        case WF_L_TEXT:
+            snprintf(out, n, "%s", L.text);
+            return;
+        default:
+            snprintf(out, n, "");
+            return;
+    }
+}
+
+// Once-per-second refresh of the text layers of a custom face.
+static void wf_tick() {
+    if (!g_wf_custom_ok) return;
+    for (int i = 0; i < g_wf_face.nlayers; i++) {
+        WfLayer &L = g_wf_face.layers[i];
+        if (L.type == WF_L_IMAGE || !g_wf_ui[i].obj) continue;
+        char t[96];
+        wf_layer_text(L, t, sizeof(t));
+        if (strcmp(t, g_wf_ui[i].last) != 0) {
+            strncpy(g_wf_ui[i].last, t, sizeof(g_wf_ui[i].last) - 1);
+            g_wf_ui[i].last[sizeof(g_wf_ui[i].last) - 1] = 0;
+            lv_label_set_text(g_wf_ui[i].obj, t);
+        }
+    }
+}
+
+// ---- custom face build -----------------------------------------------------
+static void wf_build_face() {
+    lv_obj_t *s = lv_obj_create(NULL);
+    screens[SCREEN_FACE] = s;
+    memset(g_wf_ui, 0, sizeof(g_wf_ui));
+    g_wf_img_count = 0;
+    g_wf_bg_img = nullptr;
+
+    lv_obj_set_style_bg_color(s, lv_color_hex(g_wf_face.bg_color), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(s, 0, 0);
+
+    // Background image / photo (hidden when the face has a colour background).
+    g_wf_bg_img = lv_img_create(s);
+    lv_obj_align(g_wf_bg_img, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_add_flag(g_wf_bg_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(g_wf_bg_img, LV_OBJ_FLAG_CLICKABLE);
+    wf_refresh_bg();
+
+    for (int i = 0; i < g_wf_face.nlayers; i++) {
+        WfLayer &L = g_wf_face.layers[i];
+        if (L.type == WF_L_IMAGE) {
+            if (!L.file[0] || g_wf_img_count >= WF_MAX_LAYERS) continue;
+            String p = String("/WATCH/faces/") + g_wf_face.id + "/" + L.file;
+            File f = SD_MMC.open(p.c_str(), FILE_READ);
+            if (!f) continue;                          // missing asset: skip layer
+            uint8_t hdr[8];
+            if (f.read(hdr, 8) != 8 || memcmp(hdr, "LVI1", 4) != 0) { f.close(); continue; }
+            uint16_t w = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+            uint16_t h = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
+            if (w < 1 || h < 1 || w > LCD_WIDTH || h > LCD_HEIGHT) { f.close(); continue; }
+            size_t need = (size_t)w * h * 2;
+            if (f.size() < need + 8) { f.close(); continue; }
+            uint8_t *buf = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!buf) buf = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_8BIT);
+            if (!buf) { f.close(); continue; }
+            size_t got = f.read(buf, need);
+            f.close();
+            if (got != need) { heap_caps_free(buf); continue; }
+            WfImgSlot &slot = g_wf_imgs[g_wf_img_count++];
+            slot.buf = buf;
+            memset(&slot.dsc, 0, sizeof(slot.dsc));
+            slot.dsc.header.cf = LV_IMG_CF_TRUE_COLOR_CHROMA_KEYED;
+            slot.dsc.header.w = w;
+            slot.dsc.header.h = h;
+            slot.dsc.data_size = need;
+            slot.dsc.data = buf;
+            lv_obj_t *img = lv_img_create(s);
+            lv_img_set_src(img, &slot.dsc);
+            lv_obj_align(img, LV_ALIGN_TOP_LEFT, L.x, L.y);
+            lv_obj_set_style_img_opa(img, L.opacity, 0);
+            lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
+            g_wf_ui[i].obj = img;
+            g_wf_ui[i].last[0] = 0;
+            continue;
+        }
+        // text layers
+        lv_obj_t *lbl = lv_label_create(s);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(L.color), 0);
+        lv_obj_set_style_text_opa(lbl, L.opacity, 0);
+        lv_obj_set_style_text_font(lbl, wf_get_font(L.font, L.size), 0);
+        lv_obj_t *par = lbl;
+        (void)par;
+        lv_obj_align(lbl,
+                     L.align == WF_AL_CENTER ? LV_ALIGN_TOP_MID :
+                     L.align == WF_AL_RIGHT  ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT,
+                     L.x, L.y);
+        g_wf_ui[i].obj = lbl;
+        g_wf_ui[i].last[0] = 0;
+    }
+    wf_tick();
+}
+
+// Rebuild the watch-face screen after the active face or its assets changed.
+// The old screen is deleted after the new one is built; it must not be the
+// screen that is showing right now.
+static void wf_rebuild_face_screen() {
+    lv_obj_t *old = screens[SCREEN_FACE];
+    screens[SCREEN_FACE] = nullptr;
+    wf_free_custom();
+    build_screen_face();
+    if (old && current_screen != SCREEN_FACE) lv_obj_del(old);
+}
+
+// Called when the SD card was remounted: rescan faces, reload the active
+// face, and rebuild the face screen (only when it is not showing).
+static void wf_resync() {
+    wf_scan_faces();
+    wf_load_active();
+    if (current_screen != SCREEN_FACE) wf_rebuild_face_screen();
+}
+
+// ============================================================================
+//  Faces screen (Settings > Watch Faces): switch or delete faces
+// ============================================================================
+static void wf_style_rows() {
+    for (int r = 0; r < g_wf_row_count; r++) {
+        bool active;
+        if (g_wf_row_idx[r] < 0) active = !g_wf_custom_ok;
+        else {
+            int gi = g_wf_row_idx[r];
+            active = g_wf_custom_ok && gi < g_wf_id_count && g_wf_ids[gi] == g_wf_active_id;
+        }
+        lv_obj_t *row = g_wf_row_obj[r];
+        if (!row) continue;
+        lv_obj_set_style_border_color(row, lv_color_hex(active ? theme_primary() : theme_fg()), 0);
+        lv_obj_set_style_border_width(row, active ? 3 : 1, 0);
+        lv_obj_set_style_border_opa(row, active ? 255 : 60, 0);
+    }
+}
+
+// Row index (in g_wf_ids; -1 = built-in) of the face row that holds this widget.
+static int wf_row_of_event(lv_event_t *e) {
+    lv_obj_t *row = lv_obj_get_parent(lv_event_get_current_target(e));
+    for (int r = 0; r < g_wf_row_count; r++)
+        if (g_wf_row_obj[r] == row) return g_wf_row_idx[r];
+    return -2;
+}
+
+static void wf_use_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    int idx = wf_row_of_event(e);
+    if (idx == -2) return;
+    String id = "";
+    if (idx >= 0) {
+        if (idx >= g_wf_id_count) return;
+        id = g_wf_ids[idx];
+    }
+    wf_set_active(id);
+    if (wf_is_custom_active()) ptt_flash(String("Face: ") + g_wf_face.name, 1400);
+    else ptt_flash("Face: Built-in", 1400);
+    wf_style_rows();
+    wf_rebuild_face_screen();          // current screen is Faces, so the old one is freed
+}
+
+static void wf_delete_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    // Two taps: first tap arms, second tap within 2.5 s deletes.
+    static lv_obj_t *armed = nullptr;
+    static uint32_t armed_ms = 0;
+    lv_obj_t *btn = lv_obj_get_parent(lv_event_get_current_target(e));
+    (void)btn;
+    int idx = wf_row_of_event(e);
+    if (idx < 0 || idx >= g_wf_id_count) return;
+    if (armed != btn || millis() - armed_ms > 2500) {
+        armed = btn; armed_ms = millis();
+        lv_obj_t *l = lv_obj_get_child(btn, 0);
+        if (l) lv_label_set_text(l, "Sure?");
+        return;
+    }
+    armed = nullptr;
+    String id = g_wf_ids[idx];
+    bool was_active = wf_is_custom_active() && id == g_wf_active_id;
+    wf_rm_rf(String("/WATCH/faces/") + id);
+    if (was_active) wf_set_active("");
+    // Hide the row in place (never delete a widget inside its own event).
+    for (int r = 0; r < g_wf_row_count; r++) {
+        if (g_wf_row_idx[r] == idx && g_wf_row_obj[r]) {
+            lv_obj_add_flag(g_wf_row_obj[r], LV_OBJ_FLAG_HIDDEN);
+            g_wf_row_obj[r] = nullptr;
+        }
+    }
+    // Compact the id list and remap the remaining rows.
+    for (int i = idx; i < g_wf_id_count - 1; i++) g_wf_ids[i] = g_wf_ids[i + 1];
+    if (g_wf_id_count > 0) g_wf_id_count--;
+    for (int r = 0; r < g_wf_row_count; r++) {
+        if (g_wf_row_obj[r] && g_wf_row_idx[r] > idx) g_wf_row_idx[r]--;
+    }
+    if (was_active) wf_rebuild_face_screen();
+    wf_style_rows();
+    ptt_flash("Face deleted", 1400);
+}
+
+static void wf_init() {
+    wf_fs_register();
+    g_wf_row_count = 0;
+    wf_scan_faces();
+    wf_load_active();
+}
+
+static void wf_faces_back_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    goto_screen(SCREEN_SETTINGS);
+}
+
+static void wf_build_faces_screen() {
+    lv_obj_t *s = lv_obj_create(NULL);
+    screens[SCREEN_FACES] = s;
+    lv_obj_set_style_bg_color(s, lv_color_hex(theme_bg()), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *back = lv_label_create(s);
+    lv_label_set_text(back, LV_SYMBOL_LEFT "  Settings");
+    lv_obj_set_style_text_color(back, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_text_font(back, &lv_font_montserrat_18, 0);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 20, 22);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(back, wf_faces_back_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *title = lv_label_create(s);
+    lv_label_set_text(title, "Watch Faces");
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 54);
+
+    lv_obj_t *list = lv_obj_create(s);
+    lv_obj_set_size(list, LCD_WIDTH - 24, LCD_HEIGHT - 130);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 104);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_pad_all(list, 4, 0);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_USER_1);      // vertical drag scrolls the list
+
+    g_wf_row_count = 0;
+    int rows = 1 + g_wf_id_count;
+    for (int r = 0; r < rows && r < WF_MAX_FACES; r++) {
+        int idx = r - 1;                             // -1 = built-in
+        lv_obj_t *row = lv_obj_create(list);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, LV_PCT(100), 78);
+        lv_obj_set_style_bg_color(row, lv_color_hex(theme_fg()), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(row, 14, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(theme_fg()), 0);
+        lv_obj_set_style_border_opa(row, 60, 0);
+        lv_obj_set_style_pad_left(row, 14, 0);
+        lv_obj_set_style_pad_right(row, 10, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+        char nm[72], sub[72];
+        if (idx < 0) {
+            snprintf(nm, sizeof(nm), "Built-in face");
+            snprintf(sub, sizeof(sub), "default clock");
+        } else {
+            WfFace tmp;
+            String json;
+            strncpy(tmp.name, g_wf_ids[idx].c_str(), sizeof(tmp.name) - 1);
+            tmp.name[sizeof(tmp.name) - 1] = 0;
+            strcpy(tmp.author, "");
+            if (wf_read_text(String("/WATCH/faces/") + g_wf_ids[idx] + "/face.json", json)) {
+                String err;
+                WfFace f;
+                if (wf_parse_face(json, f, err)) {
+                    strncpy(tmp.name, f.name, sizeof(tmp.name) - 1);
+                    strncpy(tmp.author, f.author, sizeof(tmp.author) - 1);
+                }
+            }
+            snprintf(nm, sizeof(nm), "%s", tmp.name);
+            snprintf(sub, sizeof(sub), "%s", tmp.author[0] ? tmp.author : g_wf_ids[idx].c_str());
+        }
+        lv_obj_t *t = lv_label_create(row);
+        lv_label_set_text(t, nm);
+        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(t, 220);
+        lv_obj_set_style_text_color(t, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_18, 0);
+        lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 2);
+        lv_obj_t *st = lv_label_create(row);
+        lv_label_set_text(st, sub);
+        lv_label_set_long_mode(st, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(st, 220);
+        lv_obj_set_style_text_color(st, lv_color_hex(0x9A9A9A), 0);
+        lv_obj_set_style_text_font(st, &lv_font_montserrat_12, 0);
+        lv_obj_align(st, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+        lv_obj_t *use = lv_label_create(row);
+        lv_label_set_text(use, idx < 0 ? "Default" : "Use");
+        lv_obj_set_style_text_color(use, lv_color_hex(theme_primary()), 0);
+        lv_obj_set_style_text_font(use, &lv_font_montserrat_16, 0);
+        lv_obj_align(use, LV_ALIGN_RIGHT_MID, idx < 0 ? -14 : -78, 0);
+        lv_obj_add_flag(use, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(use, 14);
+        lv_obj_add_event_cb(use, wf_use_cb, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *del = nullptr;
+        if (idx >= 0) {
+            del = lv_label_create(row);
+            lv_label_set_text(del, "Delete");
+            lv_obj_set_style_text_color(del, lv_color_hex(theme_danger()), 0);
+            lv_obj_set_style_text_font(del, &lv_font_montserrat_14, 0);
+            lv_obj_align(del, LV_ALIGN_RIGHT_MID, 0, 0);
+            lv_obj_add_flag(del, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_ext_click_area(del, 10);
+            lv_obj_add_event_cb(del, wf_delete_cb, LV_EVENT_CLICKED, NULL);
+        }
+        (void)del;
+        g_wf_row_obj[g_wf_row_count] = row;
+        g_wf_row_idx[g_wf_row_count] = idx;
+        g_wf_row_count++;
+    }
+    wf_style_rows();
+    g_wf_faces_screen = s;
+}
+
+// ============================================================================
+//  Photos screen (Settings > Photos): pick the photo background from SD
+// ============================================================================
+static void wf_photos_back_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    goto_screen(SCREEN_SETTINGS);
+}
+
+static void wf_style_photo_rows() {
+    for (int i = 0; i < g_photo_count && i < MAX_PHOTOS; i++) {
+        lv_obj_t *row = g_wf_photo_row[i];
+        if (!row) continue;
+        bool active = (i == g_photo_idx);
+        lv_obj_set_style_border_color(row, lv_color_hex(active ? theme_primary() : theme_fg()), 0);
+        lv_obj_set_style_border_width(row, active ? 3 : 1, 0);
+        lv_obj_set_style_border_opa(row, active ? 255 : 60, 0);
+    }
+}
+
+static void wf_photo_pick_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx >= g_photo_count) return;
+    g_photo_idx = idx;
+    g_prefs.begin("dcw", false);
+    g_prefs.putInt("wp_idx", g_photo_idx);
+    g_prefs.end();
+    wf_style_photo_rows();
+    if (g_wf_custom_ok) wf_rebuild_face_screen();
+    ptt_flash(String("Photo: ") + wp_display_name(idx).c_str(), 1400);
+}
+
+static void wf_build_photos_screen() {
+    lv_obj_t *s = lv_obj_create(NULL);
+    screens[SCREEN_PHOTOS] = s;
+    lv_obj_set_style_bg_color(s, lv_color_hex(theme_bg()), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *back = lv_label_create(s);
+    lv_label_set_text(back, LV_SYMBOL_LEFT "  Settings");
+    lv_obj_set_style_text_color(back, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_text_font(back, &lv_font_montserrat_18, 0);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 20, 22);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(back, wf_photos_back_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *title = lv_label_create(s);
+    lv_label_set_text(title, "Photos");
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 54);
+
+    if (g_photo_count == 0) {
+        lv_obj_t *l = lv_label_create(s);
+        lv_label_set_text(l, "No photos on SD.\n\nPut 410x502 .bin files in\n/WATCH/Photos/\nthen use Settings > Resync SD.\n\nDefault background is in use.");
+        lv_obj_set_style_text_color(l, lv_color_hex(0xBBBBBB), 0);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(l, LCD_WIDTH - 40);
+        lv_obj_align(l, LV_ALIGN_CENTER, 0, 20);
+        return;
+    }
+
+    lv_obj_t *list = lv_obj_create(s);
+    lv_obj_set_size(list, LCD_WIDTH - 24, LCD_HEIGHT - 130);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 104);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_pad_all(list, 4, 0);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_USER_1);
+
+    memset(g_wf_photo_row, 0, sizeof(g_wf_photo_row));
+    for (int i = 0; i < g_photo_count && i < MAX_PHOTOS; i++) {
+        lv_obj_t *row = lv_obj_create(list);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, LV_PCT(100), 62);
+        lv_obj_set_style_bg_color(row, lv_color_hex(theme_fg()), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(row, 14, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(theme_fg()), 0);
+        lv_obj_set_style_border_opa(row, 60, 0);
+        lv_obj_set_style_pad_left(row, 14, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *t = lv_label_create(row);
+        lv_label_set_text(t, wp_display_name(i).c_str());
+        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(t, LCD_WIDTH - 150);
+        lv_obj_set_style_text_color(t, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_18, 0);
+        lv_obj_align(t, LV_ALIGN_LEFT_MID, 0, 0);
+
+        lv_obj_t *use = lv_label_create(row);
+        lv_label_set_text(use, "Use");
+        lv_obj_set_style_text_color(use, lv_color_hex(theme_primary()), 0);
+        lv_obj_set_style_text_font(use, &lv_font_montserrat_16, 0);
+        lv_obj_align(use, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_add_flag(use, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(use, 16);
+        lv_obj_add_event_cb(use, wf_photo_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        g_wf_photo_row[i] = row;
+    }
+    wf_style_photo_rows();
+}
+
+// Wrappers so the LauncherOS screen list can build these screens like the rest.
+static void build_screen_faces()  { wf_build_faces_screen(); }
+static void build_screen_photos() { wf_build_photos_screen(); }
+
+#endif // WATCH_FACE_H
+
+// ---- Bluetooth LE companion link (watch_ble.h, shared with SportOS, inlined)
+#define WB_LOG(...) USBSerial.printf(__VA_ARGS__)
+#define WB_WITH_UI 1
+static void wb_ui_off();                 // Settings switch + text when BLE auto-offs
+#define WB_TIMEOUT_HOOK() wb_ui_off()
+static bool wb_status_fill(char *buf, size_t n);
+static bool wb_face_commit(const uint8_t *buf, size_t len, char *id_out, size_t id_n, char *err, size_t errn);
+static void wb_show_hint(const char *to);
+#define WB_STATUS_FILL(buf, n) wb_status_fill(buf, n)
+#define WB_FACE_COMMIT(buf, len, id_out, id_n, err, errn) wb_face_commit(buf, len, id_out, id_n, err, errn)
+#define WB_HINT(to) wb_show_hint(to)
+// ============================================================================
+//  watch_ble.h -- Bluetooth LE companion link for LauncherOS
+// ----------------------------------------------------------------------------
+//  Shared by LauncherOS.ino and SportOS.ino.  Keep the two copies identical.
+//  Before including it, a sketch may set:
+//    #define WB_LOG(...) <printf-like call>   serial log (default: silent)
+//    #define WB_WITH_UI 1                     adds the LauncherOS Settings card
+//    #define WB_STATUS_FILL(buf, n)           fills a status line (optional)
+//    #define WB_FACE_COMMIT(buf, len, id, idn, err, errn)  applies a face
+//    #define WB_MUSIC_CHANGED()               optional: called in loop() after M| data
+//    #define WB_HINT(to)                      show "Switch to <to>?" prompt
+//  and must call wb_init() in setup().  SportOS builds its own Settings row
+//  from wb_name(), wb_connected() and wb_forget().
+//
+//  The watch advertises as a connectable BLE device.  The default name is
+//  "DualCore"; a new name can be written over BLE and is stored in NVS
+//  ("dcw"/"ble_name").  The phone companion app scans for the service UUID
+//  below, connects, renames the watch, and sends files.  The same NVS keys
+//  are used by both firmwares, so the name and the active face follow the
+//  watch whichever firmware runs.
+//
+//  Service b7c10001-6a4e-4b1f-9a3e-2f7c8d9e0a10
+//    CTRL  b7c10002  write + notify : text commands and replies
+//    DATA  b7c10003  write         : raw file bytes
+//    NAME  b7c10004  read + write  : Bluetooth name
+//    INFO  b7c10005  read          : {"name":"...","proto":2}
+//    STAT  b7c10006  notify        : status + run lines, watch -> phone
+//    FACE  b7c10007  write         : chunked watch face upload, phone -> watch
+//
+//  CTRL commands (one line each):
+//    PUT <path> <size> <crc32 as 8 hex>   -> "OK <path>"  / "ERR <why>"
+//    <DATA writes: raw bytes>             (uses the same CRC-32 as zlib)
+//    END                                  -> "DONE <bytes> <ms>" / "ERR <why>"
+//    ABORT                                -> "ABORTED"
+//    PING                                 -> "PONG"
+//    INFO                                 -> "INFO {json}"
+//    M|title=<t>|artist=<a>|playing=1|pos=42|dur=210
+//                                         (music state; no reply; t and a are
+//                                          percent-encoded; other fields out)
+//    H|to=SpotifyOS|why=music             -> "A|hint=ok" / "A|hint=off" /
+//                                            "A|hint=muted" / "A|hint=bad"
+//                                         (app switch hint; ok = a prompt is
+//                                          shown, off = hints are disabled,
+//                                          muted = fresh /DualCore/no_switch.txt
+//                                          note for that OS, bad = unknown target)
+//    PHONE <name>                         -> "OK PHONE" / "ERR phone name"
+//                                         (phone name for last_phone.txt)
+//  Writing NAME stores the new name (1-20 printable ASCII) and replies
+//  "OK <name>" or "ERR <why>" on CTRL.
+//
+//  Saved phone: on every connect the watch stores the phone address in
+//  /DualCore/last_phone.txt (lines addr=, type=, name=).  wb_boot() starts
+//  BLE at boot when that file exists; without it Bluetooth stays off.
+//
+//  STAT lines (watch -> phone, UTF-8, one line per notification, "\n" end):
+//    S|batt=87|chg=0|scr=Face   every 2 s or when a value changes
+//    R|date=2026-12-22|dist=5.20|dur=1820|pace=5:50
+//                               once per connect when a saved run exists, and
+//                               after each new saved run (SportOS only)
+//    Unknown fields are left out.  batt is 0-100, chg is 0/1, dist is km,
+//    dur is seconds, pace is min:sec per km.
+//
+//  FACE lines (phone -> watch, UTF-8, one line per write):
+//    F|start|len=<bytes>      -> "OK FACE <len>" / "ERR face <why>" on CTRL
+//    F|data|<base64 chunk>    no reply
+//    F|end                    -> "OK FACE <face_id>" / "ERR face <why>"
+//    F|abort                  -> "ABORTED"
+//  The decoded bytes are a DCF1 container: the text line "DCF1\n" followed by
+//  one entry per file: the text line "FILE <name> <size>\n" then exactly
+//  <size> raw bytes.  The first entry is "face.json"; the other entries are
+//  the image assets "*.bin".  Base64 chunks use the standard alphabet, and
+//  every chunk except the last has a length that is a multiple of 4.
+//
+//  Uses the NimBLE host that ships with the esp32 core 3.x precompiled SDK.
+//  No pairing/bonding, no encryption (file paths are restricted to /WATCH).
+// ============================================================================
+#ifndef WATCH_BLE_H
+#define WATCH_BLE_H
+
+#include <Arduino.h>
+#include <Preferences.h>
+#include <time.h>
+#include <SD_MMC.h>
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#include "esp32-hal-alloc-ble-mem.h"          // keep BLE memory from being released
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "host/ble_att.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "host/ble_hs_mbuf.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#include <store/config/ble_store_config.h>
+
+extern "C" void ble_store_config_init(void);
+
+#define WB_DEFAULT_NAME "DualCore"
+#define WB_FACE_MAX_LEN 1000000u
+#define WB_PHONE_DIR  "/DualCore"
+#define WB_PHONE_FILE "/DualCore/last_phone.txt"
+// No-switch note: written when SportOS / SpotifyOS returns to LauncherOS.
+// While the note is fresh, hints for that OS are muted.
+#define WB_NOSWITCH_FILE  "/DualCore/no_switch.txt"
+#define WB_NOSWITCH_TTL_S 300UL
+
+// Battery rule: with no phone connected for this long after BLE is switched
+// on (or after the phone disconnects), BLE stops itself.
+#ifndef WB_IDLE_OFF_MS
+#define WB_IDLE_OFF_MS 10000
+#endif
+// Optional hook a sketch can define to update its UI after that auto stop.
+#ifndef WB_TIMEOUT_HOOK
+#define WB_TIMEOUT_HOOK() do {} while (0)
+#endif
+
+#ifndef WB_LOG
+#define WB_LOG(...) do {} while (0)
+#endif
+
+// Optional sketch hooks.  Defaults keep the header self-contained.
+#ifndef WB_STATUS_FILL
+static inline bool wb_status_fill_default(char *buf, size_t n) { (void)buf; (void)n; return false; }
+#define WB_STATUS_FILL(buf, n) wb_status_fill_default(buf, n)
+#endif
+#ifndef WB_FACE_COMMIT
+static inline bool wb_face_commit_default(const uint8_t *buf, size_t len, char *id_out,
+                                          size_t id_n, char *err, size_t errn) {
+    (void)buf; (void)len;
+    if (id_out && id_n) id_out[0] = 0;
+    if (err && errn) snprintf(err, errn, "unsupported");
+    return false;
+}
+#define WB_FACE_COMMIT(buf, len, id_out, id_n, err, errn) \
+    wb_face_commit_default(buf, len, id_out, id_n, err, errn)
+#endif
+#ifndef WB_MUSIC_CHANGED
+#define WB_MUSIC_CHANGED() do {} while (0)
+#endif
+#ifndef WB_HINT
+#define WB_HINT(to) do { (void)(to); } while (0)
+#endif
+
+// UUIDs, little endian byte order (BLE_UUID128_INIT takes LSB first).
+static const ble_uuid128_t WB_SVC_UUID  = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x01,0x00,0xc1,0xb7);
+static const ble_uuid128_t WB_CTRL_UUID = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x02,0x00,0xc1,0xb7);
+static const ble_uuid128_t WB_DATA_UUID = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x03,0x00,0xc1,0xb7);
+static const ble_uuid128_t WB_NAME_UUID = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x04,0x00,0xc1,0xb7);
+static const ble_uuid128_t WB_INFO_UUID = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x05,0x00,0xc1,0xb7);
+static const ble_uuid128_t WB_STAT_UUID = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x06,0x00,0xc1,0xb7);
+static const ble_uuid128_t WB_FACE_UUID = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x07,0x00,0xc1,0xb7);
+
+enum WbChar { WB_CH_CTRL = 1, WB_CH_DATA, WB_CH_NAME, WB_CH_INFO, WB_CH_STAT, WB_CH_FACE };
+
+// ---- music state (written by the BLE task, read in loop()) -----------------
+struct WbMusicState {
+    bool has_title, has_artist, has_playing, has_pos, has_dur;
+    char title[129];
+    char artist[97];
+    uint8_t playing;
+    int32_t pos, dur;
+};
+static WbMusicState g_wb_music;
+static volatile bool g_wb_music_pending = false;
+static portMUX_TYPE g_wb_music_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void wb_music_get(WbMusicState &out) {
+    portENTER_CRITICAL(&g_wb_music_mux);
+    out = g_wb_music;
+    portEXIT_CRITICAL(&g_wb_music_mux);
+}
+
+// ---- state -----------------------------------------------------------------
+static char     g_wb_name[24] = WB_DEFAULT_NAME;
+static bool     g_wb_started = false;
+static volatile int8_t g_wb_want = -1;   // -1 none, 0 off, 1 on (set by wb_request)
+static uint32_t g_wb_start_ms = 0;
+static uint32_t g_wb_try_ms = 0;        // when the 10 s no-phone window started
+static bool     g_wb_warned = false;
+static volatile bool g_wb_synced = false;
+static volatile bool g_wb_adv = false;
+static volatile uint16_t g_wb_conn = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t g_wb_h_ctrl = 0, g_wb_h_data = 0, g_wb_h_name = 0, g_wb_h_info = 0;
+static uint16_t g_wb_h_stat = 0, g_wb_h_face = 0;
+
+// upload state
+static Preferences g_wb_prefs;      // NVS namespace "dcw" (same in both firmwares)
+static File     g_wb_file;
+static bool     g_wb_put_active = false;
+static bool     g_wb_put_failed = false;
+static char     g_wb_put_path[80];
+static uint32_t g_wb_put_size = 0;
+static uint32_t g_wb_put_got = 0;
+static uint32_t g_wb_put_crc_want = 0;
+static uint32_t g_wb_put_crc = 0xFFFFFFFFu;
+static uint32_t g_wb_put_ms = 0;
+
+// face upload state (phone -> watch, F| lines on FACE)
+static uint8_t *g_wb_face_buf = nullptr;
+static uint32_t g_wb_face_len = 0, g_wb_face_got = 0;
+static bool     g_wb_face_active = false;
+static uint8_t *g_wb_face_done = nullptr;
+static uint32_t g_wb_face_done_len = 0;
+
+// status line state (watch -> phone, S| / R| lines on STAT)
+static char     g_wb_stat_last[180] = "";
+static uint32_t g_wb_stat_poll_ms = 0;
+static uint32_t g_wb_stat_sent_ms = 0;
+static bool     g_wb_stat_first = true;
+
+// saved phone (/DualCore/last_phone.txt) and app switch hints
+static char     g_wb_peer_addr[20] = "";    // phone BLE address "AA:BB:CC:DD:EE:FF"
+static uint8_t  g_wb_peer_type = 0;
+static char     g_wb_peer_name[44] = "";
+static bool     g_wb_phone_saved = false;
+static volatile bool g_wb_hint_pending = false;
+static char     g_wb_hint_to[16] = "";
+
+#ifdef WB_WITH_UI
+// Settings card widgets (recreated when the Settings screen is rebuilt)
+static lv_obj_t *g_wb_sub_lbl = nullptr;
+static lv_obj_t *g_wb_forget_lbl = nullptr;
+static char      g_wb_last_sub[96] = "";
+#endif
+
+// ---- helpers ---------------------------------------------------------------
+static int wb_hexv(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static uint32_t wb_crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    return crc;
+}
+
+// Advertised name: 1-20 printable ASCII, no leading/trailing space, no quote
+// or backslash (keeps the INFO JSON simple).
+static bool wb_valid_name(const char *s) {
+    if (!s) return false;
+    size_t n = strlen(s);
+    if (n < 1 || n > 20) return false;
+    if (s[0] == ' ' || s[n - 1] == ' ') return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c < 0x20 || c > 0x7E || c == '\"' || c == '\\') return false;
+    }
+    return true;
+}
+
+// File path for PUT: must be under /WATCH/faces/, /WATCH/fonts/ or
+// /WATCH/Photos/, made of safe segments only.
+static bool wb_safe_path(const char *p) {
+    if (!p) return false;
+    size_t n = strlen(p);
+    if (n < 8 || n > 70) return false;
+    const char *rest = nullptr;
+    if      (!strncmp(p, "/WATCH/faces/", 13))  rest = p + 13;
+    else if (!strncmp(p, "/WATCH/fonts/", 13))  rest = p + 13;
+    else if (!strncmp(p, "/WATCH/Photos/", 14)) rest = p + 14;
+    else return false;
+    if (!*rest) return false;
+    int segs = 0;
+    while (*rest) {
+        const char *e = strchr(rest, '/');
+        size_t sl = e ? (size_t)(e - rest) : strlen(rest);
+        if (sl < 1 || sl > 40) return false;
+        if (rest[0] == '.') return false;                    // no hidden, no ".."
+        for (size_t i = 0; i < sl; i++) {
+            char c = rest[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        segs++;
+        if (!e) break;
+        rest = e + 1;
+        if (!*rest) return false;
+    }
+    return segs >= 1 && segs <= 3;
+}
+
+// Create the parent folders of a /WATCH path on SD.
+static void wb_make_parents(const char *path) {
+    char tmp[80];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (!SD_MMC.exists(tmp)) SD_MMC.mkdir(tmp);
+            *p = '/';
+        }
+    }
+}
+
+// Reply line on CTRL notify (UTF-8, caller adds "\n").
+static void wb_notify(const char *s) {
+    uint16_t c = g_wb_conn;
+    if (c == BLE_HS_CONN_HANDLE_NONE || !g_wb_h_ctrl || !s) return;
+    size_t n = strlen(s);
+    if (n > 120) n = 120;
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(s, (uint16_t)n);
+    if (om) ble_gatts_notify_custom(c, g_wb_h_ctrl, om);
+}
+
+// Line on STAT notify (watch -> phone).  Clamped to the current ATT MTU - 3
+// and to 180 bytes.  Non-blocking: never waits for a reply or a buffer.
+static bool wb_notify_stat(const char *s) {
+    uint16_t c = g_wb_conn;
+    if (c == BLE_HS_CONN_HANDLE_NONE || !g_wb_h_stat || !s) return false;
+    size_t n = strlen(s);
+    if (!n) return false;
+    uint16_t mtu = ble_att_mtu(c);
+    size_t maxn = (mtu > 3) ? (size_t)(mtu - 3) : 20;
+    if (maxn > 180) maxn = 180;
+    if (n > maxn) n = maxn;
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(s, (uint16_t)n);
+    if (!om) return false;
+    return ble_gatts_notify_custom(c, g_wb_h_stat, om) == 0;
+}
+
+// After a face file is saved, remember its folder as the active face
+// (NVS "dcw"/"face_id", the key LauncherOS reads on Resync SD card).
+static void wb_note_face(const char *path) {
+    if (strncmp(path, "/WATCH/faces/", 13) != 0) return;
+    const char *id = path + 13;
+    const char *e = strchr(id, '/');
+    size_t n = e ? (size_t)(e - id) : strlen(id);
+    if (n < 1 || n > 32) return;
+    char fid[34];
+    memcpy(fid, id, n); fid[n] = 0;
+    g_wb_prefs.begin("dcw", false);
+    g_wb_prefs.putString("face_id", fid);
+    g_wb_prefs.end();
+    WB_LOG("[wb] active face -> '%s'\n", fid);
+}
+
+static void wb_abort_upload(bool delete_partial) {
+    if (g_wb_file) g_wb_file.close();
+    if (delete_partial && g_wb_put_path[0] && SD_MMC.exists(g_wb_put_path)) SD_MMC.remove(g_wb_put_path);
+    g_wb_put_active = false;
+    g_wb_put_failed = false;
+    g_wb_put_path[0] = 0;
+}
+
+// ---- saved phone + hints ---------------------------------------------------
+static bool wb_ieq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char x = *a++, y = *b++;
+        if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static bool wb_addr_valid(const char *a) {
+    if (!a || strlen(a) != 17) return false;
+    for (int i = 0; i < 17; i++) {
+        char c = a[i];
+        if (i % 3 == 2) { if (c != ':') return false; }
+        else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+// 1-40 printable ASCII, no leading/trailing space.  Empty on failure.
+static bool wb_clean_phone_name(const char *in, char *out, size_t n) {
+    if (n) out[0] = 0;
+    if (!in) return false;
+    while (*in == ' ') in++;
+    size_t l = strlen(in);
+    while (l > 0 && in[l - 1] == ' ') l--;
+    if (l < 1 || l > 40 || l >= n) return false;
+    for (size_t i = 0; i < l; i++) {
+        char c = in[i];
+        if (c < 0x20 || c > 0x7E) return false;
+    }
+    memcpy(out, in, l);
+    out[l] = 0;
+    return true;
+}
+
+// Write /DualCore/last_phone.txt.  Called only when the phone is new or its
+// name changed, so the card is not touched on every connection.
+static void wb_phone_write() {
+    if (!g_wb_peer_addr[0]) return;
+    if (!SD_MMC.exists(WB_PHONE_DIR)) SD_MMC.mkdir(WB_PHONE_DIR);
+    File f = SD_MMC.open(WB_PHONE_FILE, FILE_WRITE);
+    if (!f) { WB_LOG("[wb] cannot write %s\n", WB_PHONE_FILE); return; }
+    f.printf("addr=%s\n", g_wb_peer_addr);
+    f.printf("type=%u\n", (unsigned)g_wb_peer_type);
+    f.printf("name=%s\n", g_wb_peer_name);
+    f.close();
+    WB_LOG("[wb] saved phone %s '%s' -> %s\n", g_wb_peer_addr, g_wb_peer_name, WB_PHONE_FILE);
+}
+
+static bool wb_phone_load() {
+    g_wb_peer_addr[0] = 0;
+    g_wb_peer_type = 0;
+    g_wb_peer_name[0] = 0;
+    g_wb_phone_saved = false;
+    if (!SD_MMC.exists(WB_PHONE_FILE)) return false;
+    File f = SD_MMC.open(WB_PHONE_FILE, FILE_READ);
+    if (!f) return false;
+    int guard = 0;
+    while (f.available() && guard++ < 12) {
+        String ln = f.readStringUntil('\n'); ln.trim();
+        if (ln.startsWith("addr=")) {
+            String v = ln.substring(5); v.trim();
+            if (wb_addr_valid(v.c_str())) {
+                strncpy(g_wb_peer_addr, v.c_str(), sizeof(g_wb_peer_addr) - 1);
+                g_wb_peer_addr[sizeof(g_wb_peer_addr) - 1] = 0;
+            }
+        } else if (ln.startsWith("type=")) {
+            g_wb_peer_type = (uint8_t)ln.substring(5).toInt();
+        } else if (ln.startsWith("name=")) {
+            String v = ln.substring(5); v.trim();
+            wb_clean_phone_name(v.c_str(), g_wb_peer_name, sizeof(g_wb_peer_name));
+        }
+    }
+    f.close();
+    g_wb_phone_saved = g_wb_peer_addr[0] != 0;
+    return g_wb_phone_saved;
+}
+
+// Remember the connected phone.  The file is written only when the address
+// is new or the name changed (once per new phone).
+static void wb_phone_note_peer(uint16_t conn) {
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(conn, &desc) != 0) return;
+    ble_addr_t a = desc.peer_id_addr;
+    if (!a.val[0] && !a.val[1] && !a.val[2] && !a.val[3] && !a.val[4] && !a.val[5]) a = desc.peer_ota_addr;
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             a.val[5], a.val[4], a.val[3], a.val[2], a.val[1], a.val[0]);
+    bool changed = false;
+    if (strcmp(g_wb_peer_addr, buf) != 0) {
+        strncpy(g_wb_peer_addr, buf, sizeof(g_wb_peer_addr) - 1);
+        g_wb_peer_addr[sizeof(g_wb_peer_addr) - 1] = 0;
+        g_wb_peer_type = a.type;
+        g_wb_peer_name[0] = 0;               // new phone: wait for PHONE <name>
+        changed = true;
+    } else if (g_wb_peer_type != a.type) {
+        g_wb_peer_type = a.type;
+        changed = true;
+    }
+    if (changed) {
+        g_wb_phone_saved = true;
+        wb_phone_write();
+    }
+}
+
+// ---- no-switch note (/DualCore/no_switch.txt) ------------------------------
+// SportOS and SpotifyOS write this note just before they go back to
+// LauncherOS.  It holds the OS it came back from (from=) and the epoch second
+// when it stops counting (until=).  While it is fresh, hints to that OS get
+// "A|hint=muted" instead of a prompt, so the watch cannot bounce back and
+// forth.  It clears itself when it expires, and when hints are toggled.
+static void wb_noswitch_clear() {
+    if (SD_MMC.exists(WB_NOSWITCH_FILE)) {
+        SD_MMC.remove(WB_NOSWITCH_FILE);
+        WB_LOG("[wb] no-switch note cleared\n");
+    }
+}
+
+static void wb_noswitch_arm(const char *from) {
+    if (!from || !from[0]) return;
+    time_t now; time(&now);
+    uint32_t until = 0;
+    if (now >= (time_t)1700000000) until = (uint32_t)now + (uint32_t)WB_NOSWITCH_TTL_S;
+    if (!SD_MMC.exists(WB_PHONE_DIR)) SD_MMC.mkdir(WB_PHONE_DIR);
+    File f = SD_MMC.open(WB_NOSWITCH_FILE, FILE_WRITE);
+    if (!f) { WB_LOG("[wb] cannot write %s\n", WB_NOSWITCH_FILE); return; }
+    f.printf("from=%s\n", from);
+    f.printf("until=%lu\n", (unsigned long)until);
+    f.close();
+    WB_LOG("[wb] no-switch note from=%s until=%lu\n", from, (unsigned long)until);
+}
+
+// True when a fresh note names this OS.  An old or unset note is removed.
+static bool wb_noswitch_muted(const char *to) {
+    if (!to || !to[0] || !SD_MMC.exists(WB_NOSWITCH_FILE)) return false;
+    char from[16] = "";
+    uint32_t until = 0;
+    File f = SD_MMC.open(WB_NOSWITCH_FILE, FILE_READ);
+    if (!f) return false;
+    int guard = 0;
+    while (f.available() && guard++ < 8) {
+        String ln = f.readStringUntil('\n'); ln.trim();
+        if (ln.startsWith("from=")) {
+            String v = ln.substring(5); v.trim();
+            strncpy(from, v.c_str(), sizeof(from) - 1);
+            from[sizeof(from) - 1] = 0;
+        } else if (ln.startsWith("until=")) {
+            until = (uint32_t)strtoul(ln.substring(6).c_str(), nullptr, 10);
+        }
+    }
+    f.close();
+    time_t now; time(&now);
+    bool fresh = until > 0 && now >= (time_t)1700000000 && (time_t)until > now;
+    if (!fresh) {
+        SD_MMC.remove(WB_NOSWITCH_FILE);       // expired, or clock was not set
+        WB_LOG("[wb] no-switch note expired, cleared\n");
+        return false;
+    }
+    if (!wb_ieq(from, to)) return false;
+    WB_LOG("[wb] hint to %s muted, %u s left\n", to, (unsigned)(until - (uint32_t)now));
+    return true;
+}
+
+// ---- last running OS (NVS "dcw"/"last_os") --------------------------------
+// SportOS and SpotifyOS mark themselves at boot.  LauncherOS reads the key at
+// boot: when it names another OS, LauncherOS was just returned to and writes
+// the no-switch note itself, so the mute works even if the other OS did not
+// get to write it.  A normal LauncherOS boot finds "LauncherOS" and writes
+// no note.
+static void wb_os_mark(const char *os) {
+    if (!os || !os[0]) return;
+    g_wb_prefs.begin("dcw", false);
+    g_wb_prefs.putString("last_os", os);
+    g_wb_prefs.end();
+}
+
+// Called once at boot by LauncherOS.  Returns true when it armed the note.
+static bool wb_noswitch_auto(const char *self) {
+    char prev[16] = "";
+    g_wb_prefs.begin("dcw", true);
+    String v = g_wb_prefs.getString("last_os", "");
+    g_wb_prefs.end();
+    strncpy(prev, v.c_str(), sizeof(prev) - 1);
+    prev[sizeof(prev) - 1] = 0;
+    if (!prev[0] || wb_ieq(prev, self)) return false;    // was already here
+    if (!(wb_ieq(prev, "SpotifyOS") || wb_ieq(prev, "SportOS"))) return false;
+    const char *from = wb_ieq(prev, "SpotifyOS") ? "SpotifyOS" : "SportOS";
+    wb_noswitch_arm(from);
+    WB_LOG("[wb] returned from %s -> no-switch note armed\n", from);
+    return true;
+}
+
+static bool wb_hints_get() {
+    g_wb_prefs.begin("dcw", true);
+    bool v = g_wb_prefs.getBool("hints", false);
+    g_wb_prefs.end();
+    return v;
+}
+
+static void wb_hints_set(bool on) {
+    g_wb_prefs.begin("dcw", false);
+    g_wb_prefs.putBool("hints", on);
+    g_wb_prefs.end();
+    wb_noswitch_clear();           // any toggle clears the no-switch note
+    WB_LOG("[wb] app switch hints %s\n", on ? "on" : "off");
+}
+
+static void wb_handle_hint(const char *line) {
+    // H|to=SpotifyOS|why=music   (why is phone-side info; the watch ignores it)
+    char to[16] = "";
+    const char *p = line + 2;
+    while (*p) {
+        const char *e = strchr(p, '|');
+        size_t tl = e ? (size_t)(e - p) : strlen(p);
+        if (tl > 3 && !strncmp(p, "to=", 3)) {
+            size_t vl = tl - 3;
+            if (vl >= sizeof(to)) vl = sizeof(to) - 1;
+            memcpy(to, p + 3, vl);
+            to[vl] = 0;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    if (!wb_hints_get()) { wb_notify("A|hint=off\n"); return; }
+    if (!to[0] || !(wb_ieq(to, "SpotifyOS") || wb_ieq(to, "SportOS") || wb_ieq(to, "LauncherOS"))) {
+        wb_notify("A|hint=bad\n");
+        return;
+    }
+    if (wb_noswitch_muted(to)) { wb_notify("A|hint=muted\n"); return; }
+    strncpy(g_wb_hint_to, to, sizeof(g_wb_hint_to) - 1);
+    g_wb_hint_to[sizeof(g_wb_hint_to) - 1] = 0;
+    g_wb_hint_pending = true;
+    wb_notify("A|hint=ok\n");
+}
+
+// ---- F| face upload --------------------------------------------------------
+static void wb_face_release() {
+    if (g_wb_face_buf) heap_caps_free(g_wb_face_buf);
+    g_wb_face_buf = nullptr;
+    g_wb_face_len = g_wb_face_got = 0;
+    g_wb_face_active = false;
+}
+static void wb_face_release_done() {
+    if (g_wb_face_done) heap_caps_free(g_wb_face_done);
+    g_wb_face_done = nullptr;
+    g_wb_face_done_len = 0;
+}
+static int wb_b64v(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static void wb_handle_face(const char *line_in) {
+    char line[320];
+    strncpy(line, line_in, sizeof(line) - 1);
+    line[sizeof(line) - 1] = 0;
+    int l = strlen(line);
+    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = 0;
+
+    if (!strncmp(line, "F|start", 7)) {
+        const char *lp = strstr(line, "len=");
+        if (!lp) { wb_notify("ERR face syntax\n"); return; }
+        char *endp = nullptr;
+        unsigned long v = strtoul(lp + 4, &endp, 10);
+        if (!endp || endp == lp + 4 || *endp || v < 1 || v > WB_FACE_MAX_LEN) {
+            wb_notify("ERR face len\n");
+            return;
+        }
+        wb_face_release();
+        wb_face_release_done();
+        g_wb_face_buf = (uint8_t *)heap_caps_malloc((size_t)v, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_wb_face_buf) g_wb_face_buf = (uint8_t *)heap_caps_malloc((size_t)v, MALLOC_CAP_8BIT);
+        if (!g_wb_face_buf) { wb_notify("ERR face nomem\n"); return; }
+        g_wb_face_len = (uint32_t)v;
+        g_wb_face_got = 0;
+        g_wb_face_active = true;
+        char out[48];
+        snprintf(out, sizeof(out), "OK FACE %lu\n", (unsigned long)v);
+        wb_notify(out);
+        return;
+    }
+    if (!strncmp(line, "F|data|", 7)) {
+        if (!g_wb_face_active || !g_wb_face_buf) return;
+        const char *p = line + 7;
+        uint32_t used = g_wb_face_got;
+        int vals[4];
+        int nv = 0;
+        bool bad = false;
+        for (; *p && !bad; p++) {
+            char c = *p;
+            if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+            if (c == '=') break;
+            int v = wb_b64v(c);
+            if (v < 0) { bad = true; break; }
+            vals[nv++] = v;
+            if (nv == 4) {
+                uint32_t o = (uint32_t)((vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3]);
+                if (used + 3 > g_wb_face_len) { bad = true; break; }
+                g_wb_face_buf[used++] = (uint8_t)(o >> 16);
+                g_wb_face_buf[used++] = (uint8_t)(o >> 8);
+                g_wb_face_buf[used++] = (uint8_t)o;
+                nv = 0;
+            }
+        }
+        if (!bad) {
+            if (nv == 2) {
+                if (used + 1 > g_wb_face_len) bad = true;
+                else g_wb_face_buf[used++] = (uint8_t)((vals[0] << 2) | (vals[1] >> 4));
+            } else if (nv == 3) {
+                if (used + 2 > g_wb_face_len) bad = true;
+                else {
+                    g_wb_face_buf[used++] = (uint8_t)((vals[0] << 2) | (vals[1] >> 4));
+                    g_wb_face_buf[used++] = (uint8_t)(((vals[1] & 0x0F) << 4) | (vals[2] >> 2));
+                }
+            } else if (nv == 1) bad = true;
+        }
+        if (bad) {
+            wb_face_release();
+            wb_notify("ERR face base64\n");
+        } else {
+            g_wb_face_got = used;
+        }
+        return;
+    }
+    if (!strcmp(line, "F|end")) {
+        if (!g_wb_face_active || !g_wb_face_buf) { wb_notify("ERR face no_start\n"); return; }
+        if (g_wb_face_got != g_wb_face_len) {
+            char out[64];
+            snprintf(out, sizeof(out), "ERR face size %u/%u\n",
+                     (unsigned)g_wb_face_got, (unsigned)g_wb_face_len);
+            wb_face_release();
+            wb_notify(out);
+            return;
+        }
+        // Hand the complete buffer to loop() (wb_service): the sketch
+        // validates, writes the SD card and updates LVGL there.
+        wb_face_release_done();
+        g_wb_face_done = g_wb_face_buf;
+        g_wb_face_done_len = g_wb_face_len;
+        g_wb_face_buf = nullptr;
+        g_wb_face_len = g_wb_face_got = 0;
+        g_wb_face_active = false;
+        return;
+    }
+    if (!strcmp(line, "F|abort") || !strcmp(line, "F|ABORT")) {
+        wb_face_release();
+        wb_face_release_done();
+        wb_notify("ABORTED\n");
+        return;
+    }
+    wb_notify("ERR face cmd\n");
+}
+
+// ---- M| music state --------------------------------------------------------
+static void wb_url_decode(const char *s, size_t n, char *out, size_t outn) {
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < outn; i++) {
+        char c = s[i];
+        if (c == '%' && i + 2 < n) {
+            int a = wb_hexv(s[i + 1]), b = wb_hexv(s[i + 2]);
+            if (a >= 0 && b >= 0) { c = (char)((a << 4) | b); i += 2; }
+        }
+        out[o++] = c;
+    }
+    out[o] = 0;
+}
+
+static void wb_handle_music(const char *line) {
+    WbMusicState m = {};
+    const char *p = line + 2;            // after "M|"
+    while (*p) {
+        const char *e = strchr(p, '|');
+        size_t tl = e ? (size_t)(e - p) : strlen(p);
+        const char *eq = (const char *)memchr(p, '=', tl);
+        if (eq) {
+            size_t kl = (size_t)(eq - p);
+            const char *v = eq + 1;
+            size_t vl = tl - kl - 1;
+            if (kl == 5 && !strncmp(p, "title", 5)) {
+                wb_url_decode(v, vl, m.title, sizeof(m.title));
+                m.has_title = true;
+            } else if (kl == 6 && !strncmp(p, "artist", 6)) {
+                wb_url_decode(v, vl, m.artist, sizeof(m.artist));
+                m.has_artist = true;
+            } else if (kl == 7 && !strncmp(p, "playing", 7)) {
+                if (vl >= 1) {
+                    if (v[0] == '1' || v[0] == 't' || v[0] == 'T') { m.playing = 1; m.has_playing = true; }
+                    else if (v[0] == '0' || v[0] == 'f' || v[0] == 'F') { m.playing = 0; m.has_playing = true; }
+                }
+            } else if (kl == 3 && !strncmp(p, "pos", 3)) {
+                char tmp[16];
+                if (vl < sizeof(tmp)) {
+                    memcpy(tmp, v, vl); tmp[vl] = 0;
+                    char *endp = nullptr; long x = strtol(tmp, &endp, 10);
+                    if (endp != tmp && *endp == 0 && x >= 0 && x <= 86400L) { m.pos = (int32_t)x; m.has_pos = true; }
+                }
+            } else if (kl == 3 && !strncmp(p, "dur", 3)) {
+                char tmp[16];
+                if (vl < sizeof(tmp)) {
+                    memcpy(tmp, v, vl); tmp[vl] = 0;
+                    char *endp = nullptr; long x = strtol(tmp, &endp, 10);
+                    if (endp != tmp && *endp == 0 && x >= 0 && x <= 86400L) { m.dur = (int32_t)x; m.has_dur = true; }
+                }
+            }
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    portENTER_CRITICAL(&g_wb_music_mux);
+    g_wb_music = m;
+    portEXIT_CRITICAL(&g_wb_music_mux);
+    g_wb_music_pending = true;
+}
+
+// ---- CTRL commands ---------------------------------------------------------
+static void wb_handle_ctrl(const char *line_in) {
+    char line[516];
+    strncpy(line, line_in, sizeof(line) - 1);
+    line[sizeof(line) - 1] = 0;
+    // trim trailing CR/LF/spaces
+    int l = strlen(line);
+    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = 0;
+
+    if (!strcmp(line, "PING")) { wb_notify("PONG\n"); return; }
+    if (!strcmp(line, "INFO")) {
+        char out[120];
+        snprintf(out, sizeof(out), "INFO {\"name\":\"%s\",\"proto\":2}\n", g_wb_name);
+        wb_notify(out);
+        return;
+    }
+    if (!strncmp(line, "M|", 2)) { wb_handle_music(line); return; }
+    if (!strncmp(line, "H|", 2)) { wb_handle_hint(line); return; }
+    if (!strncmp(line, "PHONE", 5) && (line[5] == ' ' || line[5] == 0)) {
+        const char *nm = (line[5] == ' ') ? line + 6 : "";
+        char clean[44];
+        if (!wb_clean_phone_name(nm, clean, sizeof(clean))) { wb_notify("ERR phone name\n"); return; }
+        if (strcmp(clean, g_wb_peer_name) != 0) {
+            strcpy(g_wb_peer_name, clean);
+            g_wb_phone_saved = g_wb_phone_saved || g_wb_peer_addr[0] != 0;
+            wb_phone_write();
+        }
+        wb_notify("OK PHONE\n");
+        return;
+    }
+    if (!strncmp(line, "PUT ", 4)) {
+        if (g_wb_put_active) wb_abort_upload(true);          // a new PUT replaces the old one
+        const char *a = line + 4;
+        const char *b = strchr(a, ' ');
+        if (!b) { wb_notify("ERR syntax\n"); return; }
+        char path[80];
+        size_t pl = (size_t)(b - a);
+        if (pl < 1 || pl >= sizeof(path)) { wb_notify("ERR path\n"); return; }
+        memcpy(path, a, pl); path[pl] = 0;
+        if (!wb_safe_path(path)) { wb_notify("ERR path\n"); return; }
+        const char *sizep = b + 1;
+        const char *c = strchr(sizep, ' ');
+        if (!c) { wb_notify("ERR syntax\n"); return; }
+        long sz = atol(sizep);
+        if (sz <= 0 || sz > 1000000L) { wb_notify("ERR size\n"); return; }
+        uint32_t want = 0;
+        for (const char *h = c + 1; *h; h++) {
+            int v = wb_hexv(*h);
+            if (v < 0) { wb_notify("ERR crc\n"); return; }
+            want = (want << 4) | (uint32_t)v;
+        }
+        wb_make_parents(path);
+        g_wb_file = SD_MMC.open(path, FILE_WRITE);
+        if (!g_wb_file) { wb_notify("ERR open\n"); return; }
+        strncpy(g_wb_put_path, path, sizeof(g_wb_put_path) - 1);
+        g_wb_put_path[sizeof(g_wb_put_path) - 1] = 0;
+        g_wb_put_size = (uint32_t)sz;
+        g_wb_put_got = 0;
+        g_wb_put_crc_want = want;
+        g_wb_put_crc = 0xFFFFFFFFu;
+        g_wb_put_failed = false;
+        g_wb_put_active = true;
+        g_wb_put_ms = millis();
+        char out[110];
+        snprintf(out, sizeof(out), "OK %s\n", path);
+        wb_notify(out);
+        return;
+    }
+    if (!strcmp(line, "END")) {
+        if (!g_wb_put_active) { wb_notify("ERR no_put\n"); return; }
+        if (g_wb_file) g_wb_file.close();
+        g_wb_put_active = false;
+        uint32_t done_ms = millis() - g_wb_put_ms;
+        uint32_t crc = g_wb_put_crc ^ 0xFFFFFFFFu;
+        char out[64];
+        if (g_wb_put_failed) {
+            SD_MMC.remove(g_wb_put_path);
+            g_wb_put_path[0] = 0;
+            wb_notify("ERR write\n");
+        } else if (g_wb_put_got != g_wb_put_size) {
+            SD_MMC.remove(g_wb_put_path);
+            g_wb_put_path[0] = 0;
+            snprintf(out, sizeof(out), "ERR size %u/%u\n", (unsigned)g_wb_put_got, (unsigned)g_wb_put_size);
+            wb_notify(out);
+        } else if (crc != g_wb_put_crc_want) {
+            SD_MMC.remove(g_wb_put_path);
+            g_wb_put_path[0] = 0;
+            snprintf(out, sizeof(out), "ERR crc %08x\n", (unsigned)crc);
+            wb_notify(out);
+        } else {
+            WB_LOG("[wb] saved %s (%u bytes, %u ms)\n", g_wb_put_path,
+                   (unsigned)g_wb_put_got, (unsigned)done_ms);
+            wb_note_face(g_wb_put_path);
+            snprintf(out, sizeof(out), "DONE %u %u\n", (unsigned)g_wb_put_got, (unsigned)done_ms);
+            wb_notify(out);
+            g_wb_put_path[0] = 0;
+        }
+        return;
+    }
+    if (!strcmp(line, "ABORT")) {
+        wb_abort_upload(true);
+        wb_notify("ABORTED\n");
+        return;
+    }
+    wb_notify("ERR cmd\n");
+}
+
+// ---- rename ----------------------------------------------------------------
+static void wb_set_name(const char *name, bool persist) {
+    strncpy(g_wb_name, name, sizeof(g_wb_name) - 1);
+    g_wb_name[sizeof(g_wb_name) - 1] = 0;
+    if (persist) {
+        g_wb_prefs.begin("dcw", false);
+        g_wb_prefs.putString("ble_name", strcmp(g_wb_name, WB_DEFAULT_NAME) == 0 ? String("") : String(g_wb_name));
+        g_wb_prefs.end();
+    }
+}
+
+// ---- advertising / GAP -----------------------------------------------------
+static int wb_gap_event(struct ble_gap_event *event, void *arg);
+
+static void wb_advertise() {
+    if (!g_wb_started || !g_wb_synced) return;
+    if (g_wb_conn != BLE_HS_CONN_HANDLE_NONE) return;
+    if (g_wb_adv) { ble_gap_adv_stop(); g_wb_adv = false; }
+
+    struct ble_hs_adv_fields adv = {};
+    adv.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    adv.uuids128 = &WB_SVC_UUID;
+    adv.num_uuids128 = 1;
+    adv.uuids128_is_complete = 1;
+    ble_gap_adv_set_fields(&adv);
+
+    struct ble_hs_adv_fields rsp = {};
+    rsp.name = (const uint8_t *)g_wb_name;
+    rsp.name_len = (uint8_t)strlen(g_wb_name);
+    rsp.name_is_complete = 1;
+    ble_gap_adv_rsp_set_fields(&rsp);
+
+    struct ble_gap_adv_params p = {};
+    p.conn_mode = BLE_GAP_CONN_MODE_UND;
+    p.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    p.itvl_min = 160;            // 100 ms
+    p.itvl_max = 320;            // 200 ms
+    uint8_t own = 0;
+    ble_hs_id_infer_auto(0, &own);
+    int rc = ble_gap_adv_start(own, NULL, BLE_HS_FOREVER, &p, wb_gap_event, NULL);
+    g_wb_adv = (rc == 0);
+    if (g_wb_adv) g_wb_try_ms = millis();     // 10 s window to get a phone
+}
+
+static int wb_gap_event(struct ble_gap_event *event, void *arg) {
+    (void)arg;
+    switch (event->type) {
+        case BLE_GAP_EVENT_CONNECT:
+            if (event->connect.status == 0) {
+                g_wb_conn = event->connect.conn_handle;
+                g_wb_adv = false;
+                g_wb_try_ms = 0;                 // connected: no auto stop
+                g_wb_stat_last[0] = 0;           // send a status line at once
+                g_wb_stat_first = true;
+                g_wb_stat_sent_ms = 0;
+                wb_phone_note_peer(event->connect.conn_handle);
+                WB_LOG("[wb] connected\n");
+            } else {
+                g_wb_adv = false;
+                wb_advertise();
+            }
+            break;
+        case BLE_GAP_EVENT_DISCONNECT:
+            g_wb_conn = BLE_HS_CONN_HANDLE_NONE;
+            g_wb_adv = false;
+            wb_abort_upload(true);          // never leave a half file behind
+            wb_face_release();              // drop a half face
+            g_wb_stat_last[0] = 0;
+            g_wb_stat_first = true;
+            WB_LOG("[wb] disconnected\n");
+            wb_advertise();
+            break;
+        case BLE_GAP_EVENT_ADV_COMPLETE:
+            g_wb_adv = false;
+            wb_advertise();
+            break;
+        case BLE_GAP_EVENT_MTU:
+            WB_LOG("[wb] mtu %d\n", event->mtu.value);
+            break;
+        default:
+            break;
+    }
+    return 0;
+}
+
+#ifdef WB_WITH_UI
+static void wb_update_card_pub();
+#endif
+
+// ---- GATT access -----------------------------------------------------------
+static int wb_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg) {
+    (void)conn_handle; (void)attr_handle;
+    int which = (int)(intptr_t)arg;
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+        if (which == WB_CH_DATA) {
+            if (!g_wb_put_active || g_wb_put_failed) return 0;
+            uint8_t buf[512];
+            uint16_t off = 0;
+            while (off < len) {
+                uint16_t n = len - off;
+                if (n > sizeof(buf)) n = sizeof(buf);
+                if (os_mbuf_copydata(ctxt->om, off, n, buf) != 0) { g_wb_put_failed = true; break; }
+                if (g_wb_put_got + n > g_wb_put_size) n = (uint16_t)(g_wb_put_size - g_wb_put_got);
+                if (n) {
+                    size_t w = g_wb_file.write(buf, n);
+                    if (w != n) { g_wb_put_failed = true; break; }
+                    g_wb_put_crc = wb_crc32_update(g_wb_put_crc, buf, n);
+                    g_wb_put_got += n;
+                }
+                off += n;
+            }
+            return 0;
+        }
+        if (which == WB_CH_CTRL) {
+            if (len > 511) len = 511;
+            char line[516];
+            if (os_mbuf_copydata(ctxt->om, 0, len, line) != 0) return 0;
+            line[len] = 0;
+            wb_handle_ctrl(line);
+            return 0;
+        }
+        if (which == WB_CH_FACE) {
+            if (len > 319) len = 319;
+            char line[324];
+            if (os_mbuf_copydata(ctxt->om, 0, len, line) != 0) return 0;
+            line[len] = 0;
+            wb_handle_face(line);
+            return 0;
+        }
+        if (which == WB_CH_NAME) {
+            if (len > 20) len = 20;
+            char nm[24];
+            if (os_mbuf_copydata(ctxt->om, 0, len, nm) != 0) return 0;
+            nm[len] = 0;
+            while (len > 0 && (nm[len - 1] == '\n' || nm[len - 1] == '\r' || nm[len - 1] == ' ')) nm[--len] = 0;
+            if (!wb_valid_name(nm)) { wb_notify("ERR name\n"); return 0; }
+            wb_set_name(nm, true);
+            if (g_wb_started) {
+                ble_svc_gap_device_name_set(g_wb_name);
+                if (g_wb_conn == BLE_HS_CONN_HANDLE_NONE) wb_advertise();
+            }
+            WB_LOG("[wb] renamed to '%s'\n", g_wb_name);
+            char out[40];
+            snprintf(out, sizeof(out), "OK %s\n", g_wb_name);
+            wb_notify(out);
+#ifdef WB_WITH_UI
+            wb_update_card_pub();
+#endif
+            return 0;
+        }
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        if (which == WB_CH_NAME) {
+            return os_mbuf_append(ctxt->om, g_wb_name, (uint16_t)strlen(g_wb_name)) == 0
+                   ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
+        if (which == WB_CH_INFO) {
+            char out[96];
+            int n = snprintf(out, sizeof(out), "{\"name\":\"%s\",\"proto\":2}", g_wb_name);
+            return os_mbuf_append(ctxt->om, out, (uint16_t)n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+// Named static arrays: a compound literal in a C++ static initializer is
+// not stored, and NimBLE then reads a NULL characteristics pointer.
+static const struct ble_gatt_chr_def wb_gatt_chrs[] = {
+    { .uuid = &WB_CTRL_UUID.u, .access_cb = wb_gatt_access, .arg = (void *)(intptr_t)WB_CH_CTRL,
+      .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY },
+    { .uuid = &WB_DATA_UUID.u, .access_cb = wb_gatt_access, .arg = (void *)(intptr_t)WB_CH_DATA,
+      .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP },
+    { .uuid = &WB_NAME_UUID.u, .access_cb = wb_gatt_access, .arg = (void *)(intptr_t)WB_CH_NAME,
+      .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE },
+    { .uuid = &WB_INFO_UUID.u, .access_cb = wb_gatt_access, .arg = (void *)(intptr_t)WB_CH_INFO,
+      .flags = BLE_GATT_CHR_F_READ },
+    { .uuid = &WB_STAT_UUID.u, .access_cb = wb_gatt_access, .arg = (void *)(intptr_t)WB_CH_STAT,
+      .flags = BLE_GATT_CHR_F_NOTIFY },
+    { .uuid = &WB_FACE_UUID.u, .access_cb = wb_gatt_access, .arg = (void *)(intptr_t)WB_CH_FACE,
+      .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP },
+    { 0 },
+};
+
+static const struct ble_gatt_svc_def wb_gatt_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &WB_SVC_UUID.u,
+        .characteristics = wb_gatt_chrs,
+    },
+    { 0 },
+};
+
+// ---- host life cycle -------------------------------------------------------
+static void wb_on_reset(int reason) { (void)reason; }
+
+static void wb_on_sync() {
+    ble_hs_util_ensure_addr(0);
+    uint8_t own = 0;                 // NimBLE writes through this pointer; never pass NULL
+    ble_hs_id_infer_auto(0, &own);
+    // Look up the characteristic handles here, in the host task, so the
+    // caller of wb_start() never has to wait for the host to sync.
+    ble_gatts_find_chr(&WB_SVC_UUID.u, &WB_CTRL_UUID.u, NULL, &g_wb_h_ctrl);
+    ble_gatts_find_chr(&WB_SVC_UUID.u, &WB_DATA_UUID.u, NULL, &g_wb_h_data);
+    ble_gatts_find_chr(&WB_SVC_UUID.u, &WB_NAME_UUID.u, NULL, &g_wb_h_name);
+    ble_gatts_find_chr(&WB_SVC_UUID.u, &WB_INFO_UUID.u, NULL, &g_wb_h_info);
+    ble_gatts_find_chr(&WB_SVC_UUID.u, &WB_STAT_UUID.u, NULL, &g_wb_h_stat);
+    ble_gatts_find_chr(&WB_SVC_UUID.u, &WB_FACE_UUID.u, NULL, &g_wb_h_face);
+    g_wb_synced = true;
+    wb_advertise();
+    WB_LOG("[wb] advertising as '%s'\n", g_wb_name);
+}
+
+static void wb_host_task(void *param) {
+    (void)param;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+static void wb_load_name() {
+    strcpy(g_wb_name, WB_DEFAULT_NAME);
+    g_wb_prefs.begin("dcw", true);
+    String n = g_wb_prefs.getString("ble_name", "");
+    g_wb_prefs.end();
+    n.trim();
+    if (wb_valid_name(n.c_str())) {
+        strncpy(g_wb_name, n.c_str(), sizeof(g_wb_name) - 1);
+        g_wb_name[sizeof(g_wb_name) - 1] = 0;
+    }
+}
+
+// Start the NimBLE host, the GATT server and advertising.  Safe to call twice.
+static bool wb_start() {
+    if (g_wb_started) { wb_advertise(); return true; }
+    wb_load_name();
+    int rc = nimble_port_init();
+    if (rc != 0) {
+        WB_LOG("[wb] nimble_port_init failed (%d)\n", rc);
+        return false;
+    }
+    ble_att_set_preferred_mtu(517);      // after host init: it takes the host lock
+    ble_hs_cfg.reset_cb = wb_on_reset;
+    ble_hs_cfg.sync_cb = wb_on_sync;
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+    ble_hs_cfg.sm_bonding = 0;
+    ble_hs_cfg.sm_mitm = 0;
+    ble_hs_cfg.sm_sc = 1;
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    ble_gatts_count_cfg(wb_gatt_svcs);
+    ble_gatts_add_svcs(wb_gatt_svcs);
+    ble_svc_gap_device_name_set(g_wb_name);
+    ble_store_config_init();
+    g_wb_synced = false;
+    g_wb_conn = BLE_HS_CONN_HANDLE_NONE;
+    g_wb_adv = false;
+    g_wb_start_ms = millis();
+    g_wb_try_ms = millis();
+    g_wb_warned = false;
+    g_wb_stat_last[0] = 0;
+    g_wb_stat_first = true;
+    nimble_port_freertos_init(wb_host_task);
+    g_wb_started = true;
+    // No wait here: the host task calls wb_on_sync() and wb_advertise()
+    // when it is ready.  Never block the caller (loop / LVGL event).
+    WB_LOG("[wb] starting\n");
+    return true;
+}
+
+// Stop advertising and shut the host down (used by the BLE toggle / Xander).
+static void wb_stop() {
+    if (!g_wb_started) return;
+    g_wb_adv = false;
+    ble_gap_adv_stop();
+    uint16_t c = g_wb_conn;
+    if (c != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(c, BLE_ERR_REM_USER_CONN_TERM);
+    wb_abort_upload(true);
+    wb_face_release();
+    wb_face_release_done();
+    nimble_port_stop();
+    nimble_port_deinit();
+    g_wb_started = false;
+    g_wb_synced = false;
+    g_wb_conn = BLE_HS_CONN_HANDLE_NONE;
+    g_wb_try_ms = 0;
+    g_wb_stat_last[0] = 0;
+    g_wb_stat_first = true;
+    WB_LOG("[wb] stopped\n");
+}
+
+static bool wb_connected() { return g_wb_conn != BLE_HS_CONN_HANDLE_NONE; }
+static bool wb_is_on()    { return g_wb_started; }
+
+// Ask loop() to start or stop BLE.  Safe to call inside an LVGL event.
+static void wb_request(bool on) { g_wb_want = on ? 1 : 0; }
+static const char *wb_name() { return g_wb_name; }
+
+// "Forget": drop the phone and go back to the default advertised name.
+static void wb_forget() {
+    g_wb_prefs.begin("dcw", false);
+    g_wb_prefs.putString("ble_name", "");
+    g_wb_prefs.end();
+    strcpy(g_wb_name, WB_DEFAULT_NAME);
+    // Forget the saved phone too, so the next boot stays off until asked.
+    g_wb_peer_addr[0] = 0;
+    g_wb_peer_type = 0;
+    g_wb_peer_name[0] = 0;
+    g_wb_phone_saved = false;
+    if (SD_MMC.exists(WB_PHONE_FILE)) SD_MMC.remove(WB_PHONE_FILE);
+    if (g_wb_started) {
+        ble_svc_gap_device_name_set(g_wb_name);
+        uint16_t c = g_wb_conn;
+        if (c != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(c, BLE_ERR_REM_USER_CONN_TERM);
+        else wb_advertise();
+    }
+}
+
+// Called from loop(), never from an event: applies a pending start/stop
+// request, finishes a face upload, pushes music changes to the UI, sends the
+// S| status line, and logs a warning if the NimBLE host does not sync in 5 s.
+static void wb_service() {
+    int8_t w = g_wb_want;
+    if (w >= 0) {
+        g_wb_want = -1;
+        if (w) {
+            if (!wb_start()) WB_TIMEOUT_HOOK();   // show it as off if start failed
+        } else {
+            wb_stop();
+        }
+    }
+    // A finished F| upload: validate + save + update the UI here, in loop().
+    if (g_wb_face_done) {
+        uint8_t *buf = g_wb_face_done;
+        uint32_t blen = g_wb_face_done_len;
+        g_wb_face_done = nullptr;
+        g_wb_face_done_len = 0;
+        char idbuf[40] = "";
+        char err[64] = "";
+        bool ok = WB_FACE_COMMIT(buf, (size_t)blen, idbuf, sizeof(idbuf), err, sizeof(err));
+        heap_caps_free(buf);
+        if (ok) {
+            char out[80];
+            snprintf(out, sizeof(out), "OK FACE %s\n", idbuf);
+            wb_notify(out);
+            WB_LOG("[wb] face '%s' active (%u bytes)\n", idbuf, (unsigned)blen);
+        } else {
+            char out[112];
+            snprintf(out, sizeof(out), "ERR face %s\n", err[0] ? err : "bad");
+            wb_notify(out);
+            WB_LOG("[wb] face rejected: %s\n", err[0] ? err : "bad");
+        }
+    }
+    // Music state changed (M| line): optional sketch hook in loop().
+    if (g_wb_music_pending) {
+        g_wb_music_pending = false;
+        WB_MUSIC_CHANGED();
+    }
+    // App switch hint (H| line): show the prompt in loop().
+    if (g_wb_hint_pending) {
+        g_wb_hint_pending = false;
+        char to[16];
+        strncpy(to, g_wb_hint_to, sizeof(to) - 1);
+        to[sizeof(to) - 1] = 0;
+        WB_HINT(to);
+    }
+    // S| status line: every 2 s or when a value changes.  The fill function
+    // runs at most every 500 ms and only while a phone is connected.
+    if (g_wb_conn != BLE_HS_CONN_HANDLE_NONE && g_wb_h_stat) {
+        uint32_t now = millis();
+        if (g_wb_stat_first || now - g_wb_stat_poll_ms >= 500) {
+            g_wb_stat_poll_ms = now;
+            char sb[180];
+            sb[0] = 0;
+            if (WB_STATUS_FILL(sb, sizeof(sb)) && sb[0]) {
+                if (g_wb_stat_first || strcmp(sb, g_wb_stat_last) != 0 ||
+                    now - g_wb_stat_sent_ms >= 2000) {
+                    g_wb_stat_first = false;
+                    if (wb_notify_stat(sb)) {
+                        strncpy(g_wb_stat_last, sb, sizeof(g_wb_stat_last) - 1);
+                        g_wb_stat_last[sizeof(g_wb_stat_last) - 1] = 0;
+                        g_wb_stat_sent_ms = now;
+                    }
+                } else {
+                    g_wb_stat_first = false;
+                }
+            } else {
+                g_wb_stat_first = false;
+            }
+        }
+    } else {
+        g_wb_stat_last[0] = 0;
+        g_wb_stat_first = true;
+        g_wb_stat_poll_ms = 0;
+        g_wb_stat_sent_ms = 0;
+    }
+    if (g_wb_started && !g_wb_synced && !g_wb_warned &&
+        millis() - g_wb_start_ms > 5000) {
+        g_wb_warned = true;
+        WB_LOG("[wb] NimBLE host did not sync\n");
+    }
+    // Battery rule: no phone connected 10 s after switching on (or after a
+    // disconnect) -> stop BLE again.
+    if (g_wb_started && g_wb_conn == BLE_HS_CONN_HANDLE_NONE && g_wb_try_ms &&
+        millis() - g_wb_try_ms > WB_IDLE_OFF_MS) {
+        WB_LOG("[wb] no phone in 10 s, Bluetooth off\n");
+        wb_stop();
+        WB_TIMEOUT_HOOK();
+    }
+}
+
+#ifdef WB_WITH_UI
+// ---- Settings card: "Connect to companion" ---------------------------------
+static void wb_update_card(bool force = false) {
+    if (!g_wb_sub_lbl) return;
+    if (screens[SCREEN_SETTINGS] == nullptr) {       // Settings screen was freed (Xander)
+        g_wb_sub_lbl = nullptr;
+        g_wb_forget_lbl = nullptr;
+        g_wb_last_sub[0] = 0;
+        return;
+    }
+    char buf[96];
+    const char *st = wb_connected() ? "connected" : (g_ble_toggle ? "not connected" : "Bluetooth off");
+    snprintf(buf, sizeof(buf), "Bluetooth name: %s | %s", g_wb_name, st);
+    if (force || strcmp(buf, g_wb_last_sub) != 0) {
+        strncpy(g_wb_last_sub, buf, sizeof(g_wb_last_sub) - 1);
+        g_wb_last_sub[sizeof(g_wb_last_sub) - 1] = 0;
+        lv_label_set_text(g_wb_sub_lbl, buf);
+    }
+}
+// Small public wrapper so functions above can refresh the card too.
+static void wb_update_card_pub() { wb_update_card(true); }
+
+static void wb_forget_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    wb_forget();
+    wb_update_card(true);
+    ptt_flash("Bluetooth name reset to DualCore", 1500);
+}
+
+// Adds the card rows to a settings list (called from build_screen_settings).
+static void wb_add_settings_card(lv_obj_t *parent) {
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, LV_PCT(100), 72);
+    lv_obj_set_style_bg_color(row, lv_color_hex(theme_fg()), 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(row, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_border_opa(row, 60, 0);
+    lv_obj_set_style_radius(row, 14, 0);
+    lv_obj_set_style_pad_left(row, 14, 0);
+    lv_obj_set_style_pad_right(row, 14, 0);
+    lv_obj_set_style_pad_top(row, 8, 0);
+    lv_obj_set_style_pad_bottom(row, 8, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *t = lv_label_create(row);
+    lv_label_set_text(t, "Connect to companion");
+    lv_obj_set_style_text_color(t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_18, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    g_wb_sub_lbl = lv_label_create(row);
+    lv_label_set_text(g_wb_sub_lbl, "");
+    lv_label_set_long_mode(g_wb_sub_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(g_wb_sub_lbl, 250);
+    lv_obj_set_style_text_color(g_wb_sub_lbl, lv_color_hex(0x888888), 0);
+    lv_obj_set_style_text_font(g_wb_sub_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_align(g_wb_sub_lbl, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    g_wb_forget_lbl = lv_label_create(row);
+    lv_label_set_text(g_wb_forget_lbl, "Forget");
+    lv_obj_set_style_text_color(g_wb_forget_lbl, lv_color_hex(theme_danger()), 0);
+    lv_obj_set_style_text_font(g_wb_forget_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_align(g_wb_forget_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_add_flag(g_wb_forget_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(g_wb_forget_lbl, 14);
+    lv_obj_add_event_cb(g_wb_forget_lbl, wb_forget_cb, LV_EVENT_CLICKED, NULL);
+
+    g_wb_last_sub[0] = 0;
+    wb_update_card(true);
+}
+
+// Called once per second from loop(): keeps the Settings card text current.
+static void wb_tick() { wb_service(); wb_update_card(false); }
+#endif // WB_WITH_UI
+
+// Boot entry point for sketches that want BLE on at boot (not used).
+static void wb_init() {
+    wb_start();
+#ifdef WB_WITH_UI
+    wb_update_card(true);
+#endif
+}
+
+// Boot decision: start BLE without a tap only when a phone was connected
+// before (/DualCore/last_phone.txt exists).  Returns true when it asked for
+// BLE to start; loop() applies the request through wb_service().
+static bool wb_boot() {
+    bool have = wb_phone_load();
+    if (have) {
+        WB_LOG("[wb] saved phone %s '%s' -> start at boot\n", g_wb_peer_addr, g_wb_peer_name);
+        wb_request(true);
+    } else {
+        WB_LOG("[wb] no saved phone -> Bluetooth off at boot\n");
+    }
+    return have;
+}
+
+#endif // WATCH_BLE_H
+
+// BLE stopped itself after 10 s with no phone: show it as off in Settings.
+static void wb_ui_off() {
+    g_ble_toggle = false;
+    if (screens[SCREEN_SETTINGS] && g_ble_switch) {
+        lv_obj_clear_state(g_ble_switch, LV_STATE_CHECKED);
+    } else {
+        g_ble_switch = nullptr;
+    }
+    wb_update_card(true);
+}
+// ---- companion: face upload (F| lines on FACE) ----------------------------
+// Validates the DCF1 container in RAM first.  Only a fully valid face touches
+// the SD card, so a bad image keeps the old face and logs the reason.
+static bool wb_face_commit(const uint8_t *buf, size_t len, char *id_out, size_t id_n,
+                           char *err, size_t errn) {
+    if (id_out && id_n) id_out[0] = 0;
+    if (err && errn) err[0] = 0;
+    auto seterr = [&](const char *a, const char *b) {
+        if (b && b[0]) snprintf(err, errn, "%s %.40s", a, b);
+        else snprintf(err, errn, "%s", a);
+        WB_LOG("[wf] face upload rejected: %s\n", err);
+    };
+    if (!g_sd_ok) { seterr("no_sd", nullptr); return false; }
+    if (!buf || len < 6 || memcmp(buf, "DCF1\n", 5) != 0) { seterr("bad_container", nullptr); return false; }
+    struct FaceEntry { char name[48]; const uint8_t *data; size_t size; };
+    static FaceEntry ents[40];
+    int nent = 0;
+    size_t pos = 5;
+    auto is_al = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    while (pos < len) {
+        if (nent >= 40) { seterr("too_many_files", nullptr); return false; }
+        size_t lim = pos + 64; if (lim > len) lim = len;
+        size_t nl = pos;
+        while (nl < lim && buf[nl] != '\n') nl++;
+        if (nl >= lim || nl == pos) { seterr("bad_entry", nullptr); return false; }
+        char hdr[72];
+        size_t hl = nl - pos;
+        if (hl >= sizeof(hdr)) { seterr("bad_entry", nullptr); return false; }
+        memcpy(hdr, buf + pos, hl); hdr[hl] = 0;
+        if (strncmp(hdr, "FILE ", 5) != 0) { seterr("bad_entry", nullptr); return false; }
+        char *nm = hdr + 5;
+        char *sp = strchr(nm, ' ');
+        if (!sp) { seterr("bad_entry", nullptr); return false; }
+        *sp = 0;
+        char *szs = sp + 1;
+        size_t nml = strlen(nm);
+        bool name_ok = nml >= 1 && nml <= 47 && is_al(nm[0]);
+        for (size_t k = 0; name_ok && k < nml; k++) {
+            char c = nm[k];
+            if (!(is_al(c) || c == '_' || c == '-' || c == '.')) name_ok = false;
+        }
+        if (name_ok && strstr(nm, "..")) name_ok = false;
+        if (!name_ok) { seterr("bad_name", nullptr); return false; }
+        char *endp = nullptr;
+        unsigned long fsz = strtoul(szs, &endp, 10);
+        if (!endp || endp == szs || *endp || fsz > 600000UL) { seterr("bad_size", nullptr); return false; }
+        pos = nl + 1;
+        if ((size_t)fsz > len - pos) { seterr("truncated", nullptr); return false; }
+        if (nent == 0 && strcmp(nm, "face.json") != 0) { seterr("no_face_json", nullptr); return false; }
+        for (int k = 0; k < nent; k++)
+            if (!strcmp(ents[k].name, nm)) { seterr("dup_file", nm); return false; }
+        strncpy(ents[nent].name, nm, sizeof(ents[nent].name) - 1);
+        ents[nent].name[sizeof(ents[nent].name) - 1] = 0;
+        ents[nent].data = buf + pos;
+        ents[nent].size = (size_t)fsz;
+        nent++;
+        pos += (size_t)fsz;
+    }
+    if (nent < 1) { seterr("no_face_json", nullptr); return false; }
+    if (ents[0].size < 2 || ents[0].size > 8192) { seterr("bad_face_json", nullptr); return false; }
+    String json;
+    json.reserve(ents[0].size + 1);
+    for (size_t k = 0; k < ents[0].size; k++) json += (char)ents[0].data[k];
+    WfFace f;
+    String perr;
+    if (!wf_parse_face(json, f, perr)) { seterr("bad_face:", perr.c_str()); return false; }
+    bool idok = f.id[0] && strlen(f.id) <= 32 && is_al(f.id[0]);
+    for (size_t k = 0; idok && f.id[k]; k++) {
+        char c = f.id[k];
+        if (!(is_al(c) || c == '_' || c == '-')) idok = false;
+    }
+    if (!idok) { seterr("bad_id", nullptr); return false; }
+    // Every *.bin asset must be a valid LVI1 image layer, or a full-screen raw
+    // photo (411,640 bytes; 411,644 with the 4-byte photo header).
+    for (int k = 1; k < nent; k++) {
+        const char *a = ents[k].name;
+        size_t al = strlen(a);
+        bool isbin = al >= 4 && a[al - 4] == '.' &&
+                     (a[al - 3] == 'b' || a[al - 3] == 'B') &&
+                     (a[al - 2] == 'i' || a[al - 2] == 'I') &&
+                     (a[al - 1] == 'n' || a[al - 1] == 'N');
+        if (!isbin) { seterr("bad_file", a); return false; }
+        const uint8_t *d = ents[k].data;
+        size_t ds = ents[k].size;
+        bool israw = (ds == 411640 || ds == 411644);
+        bool islvi = false;
+        if (ds >= 8 && d[0] == 'L' && d[1] == 'V' && d[2] == 'I' && d[3] == '1') {
+            uint16_t w = (uint16_t)d[4] | ((uint16_t)d[5] << 8);
+            uint16_t h = (uint16_t)d[6] | ((uint16_t)d[7] << 8);
+            if (w >= 1 && h >= 1 && w <= LCD_WIDTH && h <= LCD_HEIGHT && ds == (size_t)w * h * 2 + 8) islvi = true;
+        }
+        if (!israw && !islvi) { seterr("bad_image", a); return false; }
+    }
+    if (f.bg_type == WF_BG_IMAGE) {
+        int bi = -1;
+        for (int k = 1; k < nent; k++) if (!strcmp(ents[k].name, f.bg_file)) { bi = k; break; }
+        if (bi < 0) { seterr("missing_image", f.bg_file); return false; }
+        if (ents[bi].size != 411640 && ents[bi].size != 411644) { seterr("bad_image", f.bg_file); return false; }
+    }
+    for (int k = 0; k < f.nlayers; k++) {
+        if (f.layers[k].type != WF_L_IMAGE || !f.layers[k].file[0]) continue;
+        bool found = false;
+        for (int e = 1; e < nent; e++) if (!strcmp(ents[e].name, f.layers[k].file)) { found = true; break; }
+        if (!found) { seterr("missing_image", f.layers[k].file); return false; }
+    }
+    // Write to a staging folder, then swap it in for the real face folder.
+    String staging = "/WATCH/faces/.incoming";
+    if (!SD_MMC.exists("/WATCH/faces")) SD_MMC.mkdir("/WATCH/faces");
+    wf_rm_rf(staging);
+    if (!SD_MMC.mkdir(staging.c_str())) { seterr("sd_mkdir", nullptr); return false; }
+    for (int k = 0; k < nent; k++) {
+        String p = staging + "/" + ents[k].name;
+        File wf = SD_MMC.open(p.c_str(), FILE_WRITE);
+        if (!wf) { wf_rm_rf(staging); seterr("sd_open", ents[k].name); return false; }
+        size_t wr = wf.write(ents[k].data, ents[k].size);
+        wf.close();
+        if (wr != ents[k].size) { wf_rm_rf(staging); seterr("sd_write", ents[k].name); return false; }
+    }
+    String target = String("/WATCH/faces/") + f.id;
+    wf_rm_rf(target);
+    if (!SD_MMC.rename(staging.c_str(), target.c_str())) { wf_rm_rf(staging); seterr("sd_rename", nullptr); return false; }
+    // Make it the active face and refresh the Face screen and Watch Faces list.
+    wf_scan_faces();
+    wf_set_active(String(f.id));
+    lv_obj_t *old_face = screens[SCREEN_FACE];
+    screens[SCREEN_FACE] = nullptr;
+    wf_free_custom();
+    build_screen_face();
+    if (old_face) {
+        if (lv_scr_act() == old_face) lv_scr_load(screens[SCREEN_FACE]);
+        lv_obj_del(old_face);
+    }
+    lv_obj_t *old_faces = screens[SCREEN_FACES];
+    screens[SCREEN_FACES] = nullptr;
+    wf_build_faces_screen();
+    if (old_faces) {
+        if (lv_scr_act() == old_faces) lv_scr_load(screens[SCREEN_FACES]);
+        lv_obj_del(old_faces);
+    }
+    if (id_out && id_n) snprintf(id_out, id_n, "%s", f.id);
+    return true;
+}
+
 
 // ---- watch-face widgets ---------------------------------------------------
 static lv_obj_t *face_bg_img=nullptr, *face_bg_fill=nullptr;
@@ -1946,6 +4820,7 @@ static char    g_faceLastDt[32] = "";
 static uint8_t g_faceLastDot    = 0xFF;
 
 static void refresh_wallpaper() {
+    if (wf_is_custom_active()) { wf_refresh_bg(); return; }   // custom face owns the background
     // v1.8: a dim power state (IDLE / NIGHT / LOW_BATT / CRITICAL) shows a
     // pure-black face instead of the wallpaper.  On an AMOLED every lit pixel
     // is current, so a photo at the same brightness level costs several times
@@ -1979,6 +4854,7 @@ static void save_wp_idx() {
 }
 
 static void update_face_time() {
+    if (wf_is_custom_active()) { wf_tick(); return; }         // custom face layers
     if (!face_time) return;
     char hm[8] = "--:--", dt[32] = "no wifi";
     struct tm tm;
@@ -2004,6 +4880,7 @@ static void update_face_time() {
 }
 
 static void update_face_battery() {
+    if (wf_is_custom_active()) { wf_tick(); return; }         // custom face layers
     if (!face_batt_icon) return;
     if (!g_has_pmu || g_batt_pct < 0) {
         lv_obj_add_flag(face_batt_icon, LV_OBJ_FLAG_HIDDEN);
@@ -2027,6 +4904,8 @@ static void update_face_battery() {
 }
 
 static void build_screen_face() {
+    wf_free_custom();
+    if (wf_is_custom_active()) { wf_build_face(); return; }   // face.json from SD
     lv_obj_t *s = lv_obj_create(NULL);
     screens[SCREEN_FACE] = s;
     g_faceLastHm[0] = 0;              // fresh widgets: force the next tick to paint
@@ -2571,6 +5450,7 @@ static void copy_error(const String &m) {
 }
 
 static bool load_app_from_sd(const AppEntry &app) {
+    wb_noswitch_clear();   // app opened by hand: drop any no-switch note
     for (int i = 0; i < g_app_count; i++)
         if (g_apps[i].path == app.path) { recent_push(i); break; }
     build_copy_screen(app.name, app.size);
@@ -3529,6 +6409,20 @@ static void build_screen_settings() {
                 LV_SYMBOL_IMAGE "  Open", theme_accent(),
                 cards_open_wallpaper_cb);
 
+    // 5a) Custom faces (SD faces from face.json).  Opens from Settings only.
+    card_action(list, "Watch Faces", "switch or delete faces on SD",
+                LV_SYMBOL_LIST "  Open", theme_accent(),
+                cards_open_faces_cb);
+
+    // 5b) Toggle: Bluetooth companion link (off at boot)
+    g_ble_switch = card_toggle(list, "Bluetooth", "companion link; off saves power",
+                g_ble_toggle, cards_on_ble_cb);
+    // 5c) Companion link: Bluetooth name, connection state, Forget
+    wb_add_settings_card(list);
+    // App switch hints: phone may ask to open SpotifyOS / SportOS (off by default)
+    card_toggle(list, "App switch hints", "phone may ask: open SpotifyOS / SportOS",
+                wb_hints_get(), cards_on_hints_cb);
+
     // 5b) XANDER -- offline companion (open + setup)
     card_action(list, "Xander", "companion - swipe up from the face",
                 LV_SYMBOL_EYE_OPEN "  Open", theme_primary(),
@@ -3540,9 +6434,6 @@ static void build_screen_settings() {
     // 6) Toggle: WiFi
     card_toggle(list, "WiFi radio", "resyncs the clock every 12 h",
                 g_wifi_toggle, cards_on_wifi_cb);
-    // 7) Toggle: BLE
-    card_toggle(list, "BLE", "off saves ~15 mA",
-                g_ble_toggle, cards_on_ble_cb);
     // 8) Haptics -- hidden rather than merely labelled.  The board exposes no
     // vibration motor, so this switch could only ever lie.  Flip the constant
     // when the hardware lands; the handler and the NVS key are already here.
@@ -3565,6 +6456,16 @@ static void build_screen_settings() {
     card_action(list, "Resync SD card", "remount + rescan apps",
                 LV_SYMBOL_REFRESH "  Run", theme_primary(),
                 cards_resync_sd_cb);
+    // 9d) Update Now -- Stable or Experimental channel over WiFi (catalogue Worker)
+    card_action(list, "Update Now", "Stable or Experimental over WiFi",
+                LV_SYMBOL_DOWNLOAD "  Open", theme_primary(),
+                cards_open_update_cb);
+    // 9e) Silent Night Check: 03:00 on charger, screen dark, at most every N days
+    card_toggle(list, "Night updates", "03:00 on charger, screen dark",
+                upd_night_on(), cards_on_night_upd_cb);
+    card_dropdown(list, "Update check days", "night check minimum gap",
+                  "1 day\n7 days\n14 days\n20 days\n30 days\n60 days",
+                  upd_days_index(), cards_on_upd_days_cb);
 
     // 10) Developer info subview
     card_action(list, "Developer Info", "heap / build / counts",
@@ -3740,6 +6641,13 @@ static void build_screen_battery() {
     lv_obj_set_style_text_color(sub, lv_color_hex(theme_primary()), 0);
     lv_obj_set_style_text_font(sub, &lv_font_montserrat_14, 0);
     lv_obj_align(sub, LV_ALIGN_TOP_LEFT, 24, 50);
+
+    // Swipe down on this screen opens SOFTWARE UPDATE.
+    lv_obj_t *uhint = lv_label_create(s);
+    lv_label_set_text(uhint, LV_SYMBOL_DOWN "  update");
+    lv_obj_set_style_text_color(uhint, lv_color_hex(0x666666), 0);
+    lv_obj_set_style_text_font(uhint, &lv_font_montserrat_12, 0);
+    lv_obj_align(uhint, LV_ALIGN_TOP_LEFT, 24, 72);
 
     // v1.4: the manual clock lives one swipe above this screen.  The hint is
     // dim so it never competes with the battery number, but it is the only
@@ -5132,17 +8040,21 @@ static void build_screen_face();
 static void build_screen_apps();
 static void build_screen_settings();
 static void build_screen_battery();
+static void build_screen_faces();
+static void build_screen_photos();
 
 static void rebuild_all_screens_and_reload(int keep_current) {
     for (int i = 0; i < NUM_SCREENS; i++) {
         if (screens[i]) { lv_obj_del(screens[i]); screens[i] = nullptr; }
     }
+    wf_free_custom();            // LVGL fonts from SD must outlive the old face only
     build_screen_face();
     build_screen_apps();
     build_screen_settings();
     build_screen_battery();
+    build_screen_faces();
     // Restore the currently-visible screen without an animation blip.
-    if (keep_current < 0 || keep_current >= NUM_SCREENS) keep_current = SCREEN_FACE;
+    if (keep_current < 0 || keep_current >= NUM_SCREENS || !screens[keep_current]) keep_current = SCREEN_FACE;
     current_screen = keep_current;
     lv_scr_load_anim(screens[keep_current], LV_SCR_LOAD_ANIM_FADE_ON,
                      SCREEN_SWITCH_ANIM_MS, 0, false);
@@ -5733,8 +8645,8 @@ static void cards_on_wifi_cb(lv_event_t *e) {
 static void cards_on_ble_cb(lv_event_t *e) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
     g_ble_toggle = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-    if (g_ble_toggle) btStart();
-    else              btStop();
+    wb_request(g_ble_toggle);        // loop() starts/stops BLE; never block here
+    wb_update_card(true);
 }
 static void cards_on_haptics_cb(lv_event_t *e) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
@@ -5742,9 +8654,21 @@ static void cards_on_haptics_cb(lv_event_t *e) {
     // No physical vibe motor exposed on this board -- kept as a UI stub
     // so the setting is persistent-ready for future hardware.
 }
+static void cards_on_hints_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    wb_hints_set(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
 static void cards_open_wallpaper_cb(lv_event_t *) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
     show_wallpaper_picker();
+}
+static void cards_open_faces_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (!screens[SCREEN_FACES]) build_screen_faces();
+    goto_screen(SCREEN_FACES);
+}
+static void cards_open_photos_cb(lv_event_t *) {
+    // Photos tab removed: Settings > Wallpaper picks the photo background.
 }
 static void cards_open_developer_cb(lv_event_t *) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
@@ -5779,6 +8703,7 @@ static void cards_resync_sd_cb(lv_event_t *) {
         scan_apps();
         load_categories_txt();
         scan_photos();
+        wf_resync();                  // faces, active face, font/photo background
         parse_wifi_config();          // the network list may have changed too
         char sbuf[48];
         snprintf(sbuf, sizeof(sbuf), "SD ok: %d apps", g_app_count);
@@ -5831,9 +8756,9 @@ static void card_labels(lv_obj_t *row, const char *title, const char *subtitle) 
     }
 }
 
-static void card_toggle(lv_obj_t *parent, const char *title,
-                        const char *subtitle, bool initial,
-                        lv_event_cb_t cb) {
+static lv_obj_t *card_toggle(lv_obj_t *parent, const char *title,
+                             const char *subtitle, bool initial,
+                             lv_event_cb_t cb) {
     lv_obj_t *row; card_row_base(parent, &row);
     card_labels(row, title, subtitle);
     lv_obj_t *sw = lv_switch_create(row);
@@ -5842,6 +8767,7 @@ static void card_toggle(lv_obj_t *parent, const char *title,
     lv_obj_set_style_bg_color(sw, lv_color_hex(theme_accent()),
                               LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return sw;
 }
 
 static void card_slider(lv_obj_t *parent, const char *title,
@@ -8898,11 +11824,11 @@ static void x_do(int intent) {
         x_finish_info(); return;
     case XI_BLE_ON:
         if (g_ble_toggle) { g_x_last = "Bluetooth is already on."; g_x_orb = 0; }
-        else { btStart(); g_ble_toggle = true; g_x_last = "Bluetooth on."; g_x_orb = 1; }
+        else { wb_request(true); g_ble_toggle = true; g_x_last = "Bluetooth on."; g_x_orb = 1; }
         x_finish_info(); return;
     case XI_BLE_OFF:
         if (!g_ble_toggle) { g_x_last = "Bluetooth is already off."; g_x_orb = 0; }
-        else { btStop(); g_ble_toggle = false; g_x_last = "Bluetooth off."; g_x_orb = 1; }
+        else { wb_request(false); g_ble_toggle = false; g_x_last = "Bluetooth off."; g_x_orb = 1; }
         x_finish_info(); return;
     case XI_GPS_ON:   g_x_gps = true;  g_x_last = "GPS marked on (no module wired on this board yet)."; g_x_orb = 1; x_finish_info(); return;
     case XI_GPS_OFF:  g_x_gps = false; g_x_last = "GPS off."; g_x_orb = 1; x_finish_info(); return;
@@ -9183,6 +12109,7 @@ static void xander_rebuild_launcher_screens() {
     if (!screens[SCREEN_APPS])     build_screen_apps();
     if (!screens[SCREEN_SETTINGS]) build_screen_settings();
     if (!screens[SCREEN_BATTERY])  build_screen_battery();
+    if (!screens[SCREEN_FACES])    build_screen_faces();
 }
 static void xander_service() {
     // Delayed 2nd free pass: frees whatever screen was active at enter time
@@ -12461,6 +15388,1344 @@ static void sd_wake() {
     }
 }
 
+// ============================================================================
+//  SOFTWARE UPDATE -- Stable / Experimental over the DualCore catalogue Worker
+// ----------------------------------------------------------------------------
+//  Settings > Update Now opens the update panel.  The panel has a channel
+//  choice: Stable (default) or Experimental (manual choice only).  Calls:
+//      GET /v1/channel/<channel>             channel file (R2 DualCore/Latest/<channel>.json)
+//      GET /v1/channel/<channel>/release     release.json (the file release_path names)
+//      GET /v1/channel/<channel>/file/<url>  one file listed in files[]
+//  A manifest is refused when its channel does not match the selected channel,
+//  when a sha256 is not 64 hex characters, when a size is missing or too
+//  large, or when a module destination is not under /WATCH/bin/.
+//
+//  Storage contract:
+//   * modules stage in /WATCH/updates/stage/<name> and install to /WATCH/bin/...
+//   * LauncherOS.bin stages at /WATCH/DualBoot/LauncherOS.bin (the verified
+//     copy stays there).  The install path copies it to
+//     /WATCH/DualBoot/DualBoot.tmp, checks size + sha256 + image head, then
+//     replaces /WATCH/DualBoot/DualBoot.bin and calls boot_prepare() -- the
+//     existing DualBoot transaction.  boot_prepare() clones the running
+//     launcher into ota_0 (rollback copy), reboots into the clone, and
+//     boot_resolve() / bk_install() writes the image into the factory slot
+//     with the "Installing LauncherOS" / "Launching" screens, checks its head
+//     and CRC, and reboots into it.  A failed check rolls the old launcher back.
+//   * every outcome goes to /WATCH/updates/updates.json
+//     (time, channel, release, files, result) and the installed version state
+//     goes to /WATCH/updates/installed.json + NVS.
+//   * "complete" is written only after the commit.  A firmware update writes
+//     "reboot_required" before the reboot and "complete" after the new
+//     firmware is running (see upd_boot_finalize()).
+//
+//  Silent Night Check: at 03:00, while charging and with the backlight off,
+//  the launcher checks the Stable channel when at least N days (default 20)
+//  have passed since the last check.  If a prerequisite is not met it defers.
+// ============================================================================
+#define UPD_BASE           "https://dualcore-catalogue.dualcore-connect.workers.dev"
+#define UPD_CH_DEFAULT     "stable"
+#define UPD_LOCAL_VERSION  "1.0.0"         // DualCore 1.0.0 runs here
+#define UPD_DIR            "/WATCH/updates"
+#define UPD_STAGE_DIR      "/WATCH/updates/stage"
+#define UPD_HISTORY_FILE   "/WATCH/updates/updates.json"
+#define UPD_INSTALLED_FILE "/WATCH/updates/installed.json"
+#define UPD_LCH_STAGE      "/WATCH/DualBoot/LauncherOS.bin"
+#define UPD_LCH_PART       "/WATCH/DualBoot/LauncherOS.bin.part"
+#define UPD_DBBIN          "/WATCH/DualBoot/DualBoot.bin"
+#define UPD_DBTMP          "/WATCH/DualBoot/DualBoot.tmp"
+#define UPD_MAX_FILES      12
+#define UPD_MAX_FILE_SIZE  (12UL * 1024UL * 1024UL)
+#define UPD_DEF_DAYS       20
+#define UPD_NIGHT_HOUR     3
+#define UPD_NIGHT_RETRY_MS (30UL * 60000UL)
+
+enum UpdState {
+    US_IDLE, US_CHECK, US_UPTODATE, US_AVAIL, US_DOWNLOAD,
+    US_VERIFY, US_INSTALL, US_COMPLETE, US_REBOOT, US_ERROR
+};
+static const char *upd_state_name(int s) {
+    switch (s) {
+        case US_IDLE:     return "Idle";
+        case US_CHECK:    return "Checking";
+        case US_UPTODATE: return "Up to date";
+        case US_AVAIL:    return "Update available";
+        case US_DOWNLOAD: return "Downloading";
+        case US_VERIFY:   return "Verifying";
+        case US_INSTALL:  return "Installing";
+        case US_COMPLETE: return "Complete";
+        case US_REBOOT:   return "Reboot required";
+        case US_ERROR:    return "Error";
+    }
+    return "Idle";
+}
+
+struct UpdFile {
+    String filename, type, component, version, destination, sha256, url, result;
+    uint32_t size;
+    bool required, launcher;
+};
+static UpdFile  g_upd_files[UPD_MAX_FILES];
+static int      g_upd_file_count = 0;
+static String   g_upd_release, g_upd_notes;
+static String   g_upd_ch_sel = UPD_CH_DEFAULT;
+static int      g_upd_ver_now[3] = {0, 0, 0}, g_upd_ver_new[3] = {0, 0, 0};
+static bool     g_upd_available = false;
+static bool     g_upd_busy = false;
+static bool     g_upd_locked = false;        // install started: channel is fixed
+static bool     g_upd_joined_wifi = false;
+static bool     g_upd_want_check = false, g_upd_want_install = false;
+static bool     g_upd_night_busy = false, g_upd_night_mode = false;
+static bool     g_upd_last_failed = false;
+static uint32_t g_upd_night_next_try = 0;
+static int      g_upd_state = US_IDLE;
+static lv_obj_t *g_upd_modal = nullptr, *g_upd_state_lbl = nullptr, *g_upd_status = nullptr;
+static lv_obj_t *g_upd_info = nullptr, *g_upd_bar = nullptr, *g_upd_pct = nullptr;
+static lv_obj_t *g_upd_pkg = nullptr, *g_upd_bytes = nullptr, *g_upd_speed = nullptr;
+static lv_obj_t *g_upd_install = nullptr, *g_upd_ch_btn[2] = {nullptr, nullptr};
+
+// ---- NVS settings + installed version state --------------------------------
+static const int kUpdDayChoices[] = {1, 7, 14, 20, 30, 60};
+static bool upd_night_on() {
+    g_prefs.begin("dcw", true);
+    bool v = g_prefs.getBool("upd_auto", true);
+    g_prefs.end();
+    return v;
+}
+static void upd_night_on_set(bool v) {
+    g_prefs.begin("dcw", false);
+    g_prefs.putBool("upd_auto", v);
+    g_prefs.end();
+}
+static int upd_days_get() {
+    g_prefs.begin("dcw", true);
+    String s = g_prefs.getString("upd_days", String(UPD_DEF_DAYS));
+    g_prefs.end();
+    long d = s.toInt();
+    if (d < 1) d = UPD_DEF_DAYS;
+    if (d > 365) d = 365;
+    return (int)d;
+}
+static void upd_days_set(int d) {
+    g_prefs.begin("dcw", false);
+    g_prefs.putString("upd_days", String(d));
+    g_prefs.end();
+}
+static int upd_days_index() {
+    int d = upd_days_get();
+    int best = 3, best_delta = 0x7FFFFFFF;
+    for (int i = 0; i < 6; i++) {
+        int delta = abs(kUpdDayChoices[i] - d);
+        if (delta < best_delta) { best_delta = delta; best = i; }
+    }
+    return best;
+}
+static uint32_t upd_last_check_get() {
+    g_prefs.begin("dcw", true);
+    String s = g_prefs.getString("upd_last", "");
+    g_prefs.end();
+    if (!s.length()) return 0;
+    return (uint32_t)strtoul(s.c_str(), nullptr, 10);
+}
+static void upd_mark_checked() {
+    time_t t = time(nullptr);
+    if (t < (time_t)TIME_VALID_MIN) return;
+    g_prefs.begin("dcw", false);
+    g_prefs.putString("upd_last", String((uint32_t)t));
+    g_prefs.end();
+}
+static String upd_installed_ver_get() {
+    g_prefs.begin("dcw", true);
+    String v = g_prefs.getString("upd_ver", UPD_LOCAL_VERSION);
+    g_prefs.end();
+    if (!v.length()) v = UPD_LOCAL_VERSION;
+    return v;
+}
+static void upd_installed_ver_set(const String &v) {
+    g_prefs.begin("dcw", false);
+    g_prefs.putString("upd_ver", v);
+    g_prefs.end();
+}
+static void upd_pend_set(const String &ver, const String &rel, const String &ch) {
+    g_prefs.begin("dcw", false);
+    g_prefs.putString("upd_pend", ver);
+    g_prefs.putString("upd_pend_rel", rel);
+    g_prefs.putString("upd_pend_ch", ch);
+    g_prefs.end();
+}
+static void upd_pend_clear() {
+    g_prefs.begin("dcw", false);
+    g_prefs.putString("upd_pend", "");
+    g_prefs.end();
+}
+
+// ---- small UI helpers -------------------------------------------------------
+static void upd_pump(uint32_t ms) {
+    uint32_t t0 = millis();
+    do { lv_timer_handler(); delay(5); } while (millis() - t0 < ms);
+}
+static void upd_status(const String &s) {
+    USBSerial.printf("[upd] %s\n", s.c_str());
+    if (g_upd_status) lv_label_set_text(g_upd_status, s.c_str());
+    lv_timer_handler();
+}
+static void upd_bar(uint32_t done, uint32_t total) {
+    if (!g_upd_bar) return;
+    int pct = total ? (int)((done * 100UL) / total) : 0;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    lv_bar_set_value(g_upd_bar, pct, LV_ANIM_OFF);
+    char b[12]; snprintf(b, sizeof(b), "%d%%", pct);
+    if (g_upd_pct) lv_label_set_text(g_upd_pct, b);
+    lv_timer_handler();
+}
+static String upd_size_str(uint32_t bytes) {
+    char b[24];
+    if (bytes >= 1024UL * 1024UL)
+        snprintf(b, sizeof(b), "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    else
+        snprintf(b, sizeof(b), "%lu KB", (unsigned long)((bytes + 1023UL) / 1024UL));
+    return String(b);
+}
+static void upd_bytes(uint32_t done, uint32_t total) {
+    if (!g_upd_bytes) return;
+    String s = upd_size_str(done) + " / " + upd_size_str(total);
+    lv_label_set_text(g_upd_bytes, s.c_str());
+    lv_timer_handler();
+}
+static void upd_speed_clear() {
+    if (g_upd_speed) lv_label_set_text(g_upd_speed, "");
+}
+static void upd_pkg_set(const String &name) {
+    if (!g_upd_pkg) return;
+    String s = "Package: " + name;
+    lv_label_set_text(g_upd_pkg, s.c_str());
+}
+static void upd_state_color(int s) {
+    if (!g_upd_state_lbl) return;
+    uint32_t c = 0xFFFFFF;
+    if (s == US_ERROR) c = theme_danger();
+    else if (s == US_COMPLETE || s == US_REBOOT || s == US_UPTODATE) c = 0x44DD88;
+    lv_obj_set_style_text_color(g_upd_state_lbl, lv_color_hex(c), 0);
+}
+static void upd_set_state(int s, const String &msg) {
+    g_upd_state = s;
+    USBSerial.printf("[upd] state=%s  %s\n", upd_state_name(s), msg.c_str());
+    if (g_upd_state_lbl) {
+        lv_label_set_text(g_upd_state_lbl, upd_state_name(s));
+        upd_state_color(s);
+    }
+    upd_status(msg);
+    if (s != US_DOWNLOAD) upd_speed_clear();
+    if (s != US_DOWNLOAD && s != US_VERIFY && s != US_INSTALL) {
+        if (g_upd_pkg) lv_label_set_text(g_upd_pkg, "");
+        if (g_upd_bytes) lv_label_set_text(g_upd_bytes, "");
+        upd_bar(0, 0);
+    }
+    if (g_upd_install) {
+        if (s == US_AVAIL && !g_upd_locked) lv_obj_clear_flag(g_upd_install, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_upd_install, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_timer_handler();
+}
+
+// ---- JSON helpers -----------------------------------------------------------
+static int upd_key_pos(const String &js, const char *key, int from = 0) {
+    String pat = String("\"") + key + "\"";
+    int p = from;
+    while (p < (int)js.length()) {
+        int i = js.indexOf(pat, p);
+        if (i < 0) return -1;
+        int j = i + (int)pat.length();
+        while (j < (int)js.length() && (js[j] == ' ' || js[j] == '\n' || js[j] == '\r' || js[j] == '\t')) j++;
+        if (j < (int)js.length() && js[j] == ':') {
+            j++;
+            while (j < (int)js.length() && (js[j] == ' ' || js[j] == '\n' || js[j] == '\r' || js[j] == '\t')) j++;
+            return j;
+        }
+        p = i + 1;
+    }
+    return -1;
+}
+static String upd_json_string_at(const String &js, int v) {
+    String out;
+    if (v < 0 || v >= (int)js.length() || js[v] != '"') return out;
+    for (int i = v + 1; i < (int)js.length(); i++) {
+        char c = js[i];
+        if (c == '"') break;
+        if (c == '\\' && i + 1 < (int)js.length()) {
+            i++;
+            char e = js[i];
+            if (e == 'n') out += '\n';
+            else if (e == 't') out += '\t';
+            else if (e == 'r') out += '\r';
+            else if (e == 'u' && i + 4 < (int)js.length()) { out += '?'; i += 4; }
+            else out += e;
+        } else out += c;
+    }
+    return out;
+}
+static String upd_field_str(const String &js, const char *key) {
+    return upd_json_string_at(js, upd_key_pos(js, key));
+}
+static bool upd_field_bool(const String &js, const char *key) {
+    int v = upd_key_pos(js, key);
+    return v >= 0 && js.substring(v, v + 4) == "true";
+}
+static uint32_t upd_field_uint(const String &js, const char *key) {
+    int v = upd_key_pos(js, key);
+    if (v < 0) return 0;
+    uint32_t x = 0;
+    while (v < (int)js.length() && js[v] >= '0' && js[v] <= '9') { x = x * 10 + (uint32_t)(js[v] - '0'); v++; }
+    return x;
+}
+static String upd_jesc(const String &s) {
+    String out;
+    for (int i = 0; i < (int)s.length(); i++) {
+        char c = s[i];
+        if (c == '"' || c == '\\') { out += '\\'; out += c; }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if ((uint8_t)c < 0x20) out += ' ';
+        else out += c;
+    }
+    return out;
+}
+static bool upd_hex64(const String &s) {
+    if (s.length() != 64) return false;
+    for (int i = 0; i < 64; i++) { char c = s[i]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false; }
+    return true;
+}
+static void upd_hex_to_bytes(const String &h, uint8_t *out) {
+    for (int i = 0; i < 32; i++) {
+        int hi = wb_hexv(h[2 * i]), lo = wb_hexv(h[2 * i + 1]);
+        out[i] = (uint8_t)(((hi < 0 ? 0 : hi) << 4) | (lo < 0 ? 0 : lo));
+    }
+}
+static bool upd_safe_rel(const String &s) {       // relative name under the release folder
+    if (!s.length() || s.length() > 100) return false;
+    if (s[0] == '/' || s.indexOf("..") >= 0 || s.indexOf('\\') >= 0 ||
+        s.indexOf('?') >= 0 || s.indexOf('#') >= 0) return false;
+    for (int i = 0; i < (int)s.length(); i++) { char c = s[i]; if (c < 0x20 || c > 0x7e) return false; }
+    return true;
+}
+static bool upd_safe_dest(const String &s) {      // destination on the SD card
+    if (!s.startsWith("/WATCH/") || s.length() > 90 || s.indexOf("..") >= 0 || s.indexOf('\\') >= 0) return false;
+    for (int i = 0; i < (int)s.length(); i++) { char c = s[i]; if (c < 0x20 || c > 0x7e) return false; }
+    return true;
+}
+static String upd_url_path(const String &s) {
+    String out;
+    for (int i = 0; i < (int)s.length(); i++) {
+        char c = s[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~' || c == '/') out += c;
+        else { char b[8]; snprintf(b, sizeof(b), "%%%02X", (unsigned)(uint8_t)c); out += b; }
+    }
+    return out;
+}
+static bool upd_parse_ver(const String &s, int out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    int n = (int)s.length();
+    for (int i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') continue;
+        if (i > 0 && (s[i - 1] == '.' || (s[i - 1] >= '0' && s[i - 1] <= '9'))) continue;
+        int v[3] = {0, 0, 0}, part = 0, j = i;
+        while (j < n && part < 3) {
+            int k = j;
+            while (k < n && s[k] >= '0' && s[k] <= '9') k++;
+            if (k == j) break;
+            long x = 0;
+            for (int q = j; q < k; q++) { x = x * 10 + (s[q] - '0'); if (x > 100000) x = 100000; }
+            v[part++] = (int)x;
+            if (k < n && s[k] == '.' && k + 1 < n && s[k + 1] >= '0' && s[k + 1] <= '9') j = k + 1;
+            else break;
+        }
+        if (part >= 2) { out[0] = v[0]; out[1] = v[1]; out[2] = v[2]; return true; }
+    }
+    return false;
+}
+static int upd_ver_cmp(const int a[3], const int b[3]) {
+    for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+static String upd_ver_str(const int v[3]) {
+    char b[24];
+    snprintf(b, sizeof(b), "%d.%d.%d", v[0], v[1], v[2]);
+    return String(b);
+}
+static bool upd_parse_files(const String &js) {
+    g_upd_file_count = 0;
+    int v = upd_key_pos(js, "files");
+    if (v < 0 || v >= (int)js.length() || js[v] != '[') return false;
+    int i = v + 1;
+    const int n = (int)js.length();
+    while (i < n) {
+        while (i < n && (js[i] == ' ' || js[i] == '\n' || js[i] == '\r' || js[i] == '\t' || js[i] == ',')) i++;
+        if (i >= n || js[i] == ']') break;
+        if (js[i] != '{') return false;
+        int start = i, depth = 0;
+        bool instr = false, esc = false;
+        for (; i < n; i++) {
+            char c = js[i];
+            if (instr) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') instr = false;
+                continue;
+            }
+            if (c == '"') { instr = true; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') { depth--; if (depth == 0) { i++; break; } }
+        }
+        if (depth != 0) return false;
+        if (g_upd_file_count >= UPD_MAX_FILES) return false;
+        String o = js.substring(start, i);
+        UpdFile &f = g_upd_files[g_upd_file_count];
+        f = UpdFile();
+        f.filename    = upd_field_str(o, "filename");
+        f.type        = upd_field_str(o, "type");
+        f.component   = upd_field_str(o, "component");
+        f.version     = upd_field_str(o, "version");
+        f.destination = upd_field_str(o, "destination");
+        f.sha256      = upd_field_str(o, "sha256");
+        f.url         = upd_field_str(o, "url");
+        f.size        = upd_field_uint(o, "size");
+        f.required    = upd_field_bool(o, "required");
+        f.result      = "pending";
+        if (!f.url.length()) f.url = f.filename;
+        f.sha256.toLowerCase();
+        // The running firmware: LauncherOS.bin (by name, component or type).
+        f.launcher = wb_ieq(f.filename.c_str(), "LauncherOS.bin") ||
+                     wb_ieq(f.component.c_str(), "LauncherOS") ||
+                     wb_ieq(f.type.c_str(), "firmware") || wb_ieq(f.type.c_str(), "launcher");
+        g_upd_file_count++;
+    }
+    return g_upd_file_count > 0;
+}
+static bool upd_manifest_ok(String &why) {
+    for (int i = 0; i < g_upd_file_count; i++) {
+        UpdFile &f = g_upd_files[i];
+        if (f.filename.length() < 5 || f.filename.length() > 60 ||
+            f.filename.indexOf('/') >= 0 || f.filename.indexOf("..") >= 0) {
+            why = "bad file name"; return false;
+        }
+        if (!upd_hex64(f.sha256)) { why = f.filename + ": bad sha256"; return false; }
+        if (f.size < 1024 || f.size > UPD_MAX_FILE_SIZE) { why = f.filename + ": bad size"; return false; }
+        if (!upd_safe_rel(f.url)) { why = f.filename + ": bad url"; return false; }
+        if (!f.launcher) {
+            if (!upd_safe_dest(f.destination)) { why = f.filename + ": bad destination"; return false; }
+            if (!f.destination.startsWith("/WATCH/bin/")) { why = f.filename + ": destination is not /WATCH/bin/"; return false; }
+        }
+    }
+    return g_upd_file_count > 0;
+}
+
+// ---- history + installed state files ---------------------------------------
+static String upd_time_str() {
+    struct tm t;
+    if (!getLocalTime(&t, 5)) return String("");
+    char b[24];
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d",
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+    return String(b);
+}
+static String upd_files_json(bool modules_only) {
+    String out = "[";
+    bool first = true;
+    for (int i = 0; i < g_upd_file_count; i++) {
+        UpdFile &f = g_upd_files[i];
+        if (modules_only && f.launcher) continue;
+        if (!first) out += ",";
+        first = false;
+        out += "{\"filename\":\"" + upd_jesc(f.filename) + "\",\"version\":\"" + upd_jesc(f.version) +
+               "\",\"destination\":\"" +
+               upd_jesc(f.launcher ? String(UPD_LCH_STAGE) : f.destination) +
+               "\",\"result\":\"" + upd_jesc(f.result.length() ? f.result : String("pending")) + "\"}";
+    }
+    out += "]";
+    return out;
+}
+// Keep the newest `max_keep` top-level objects from an old updates.json text.
+static String upd_keep_records(const String &old, int max_keep) {
+    String items[12];
+    int cnt = 0, n = (int)old.length(), i = 0;
+    while (i < n && cnt < max_keep) {
+        int s = old.indexOf('{', i);
+        if (s < 0) break;
+        int depth = 0, j = s;
+        bool instr = false, esc = false;
+        for (; j < n; j++) {
+            char c = old[j];
+            if (instr) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') instr = false;
+                continue;
+            }
+            if (c == '"') { instr = true; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') { depth--; if (depth == 0) { j++; break; } }
+        }
+        if (depth != 0) break;
+        items[cnt++] = old.substring(s, j);
+        i = j;
+    }
+    String out;
+    for (int k = 0; k < cnt; k++) { if (k) out += ","; out += items[k]; }
+    return out;
+}
+static void upd_log_outcome(const String &channel, const String &release,
+                            const String &result, const String &message) {
+    if (!g_sd_ok) return;
+    String rec = "{\"time\":\"" + upd_jesc(upd_time_str()) +
+                 "\",\"channel\":\"" + upd_jesc(channel) +
+                 "\",\"release\":\"" + upd_jesc(release) +
+                 "\",\"files\":" + upd_files_json(false) +
+                 ",\"result\":\"" + upd_jesc(result) +
+                 "\",\"message\":\"" + upd_jesc(message) + "\"}";
+    wb_make_parents(UPD_HISTORY_FILE);
+    String old;
+    File f = SD_MMC.open(UPD_HISTORY_FILE, FILE_READ);
+    if (f) {
+        if (f.size() < 60000) old = f.readString();
+        f.close();
+    }
+    String out = "[\n" + rec;
+    String kept = upd_keep_records(old, 11);
+    if (kept.length()) out += ",\n" + kept;
+    out += "\n]\n";
+    File w = SD_MMC.open(UPD_HISTORY_FILE, FILE_WRITE);
+    if (w) { w.print(out); w.close(); }
+    USBSerial.printf("[upd] updates.json: %s %s (%s)\n", channel.c_str(), result.c_str(), message.c_str());
+}
+static void upd_write_installed(const String &channel, const String &ver, bool modules) {
+    if (!g_sd_ok) return;
+    String out = "{\"launcher\":\"" + upd_jesc(ver) +
+                 "\",\"channel\":\"" + upd_jesc(channel) +
+                 "\",\"updated\":\"" + upd_jesc(upd_time_str()) +
+                 "\",\"files\":" + (modules ? upd_files_json(true) : String("[]")) + "}\n";
+    wb_make_parents(UPD_INSTALLED_FILE);
+    File w = SD_MMC.open(UPD_INSTALLED_FILE, FILE_WRITE);
+    if (w) { w.print(out); w.close(); }
+    USBSerial.printf("[upd] installed.json: launcher=%s\n", ver.c_str());
+}
+// Called at boot after the SD card is mounted.  A pending firmware update can
+// only be marked complete here, when the new image is really running.
+static void upd_boot_finalize() {
+    g_prefs.begin("dcw", true);
+    String pend = g_prefs.getString("upd_pend", "");
+    String prel = g_prefs.getString("upd_pend_rel", "");
+    String pch  = g_prefs.getString("upd_pend_ch", UPD_CH_DEFAULT);
+    g_prefs.end();
+    if (!pend.length()) return;
+    upd_pend_clear();
+    g_upd_file_count = 0;
+    int a[3], b[3];
+    bool same = upd_parse_ver(UPD_LOCAL_VERSION, a) && upd_parse_ver(pend, b) &&
+                upd_ver_cmp(a, b) == 0;
+    if (same) {
+        upd_installed_ver_set(UPD_LOCAL_VERSION);
+        upd_write_installed(pch, UPD_LOCAL_VERSION, false);
+        upd_log_outcome(pch, prel.length() ? prel : pend, "complete",
+                        "firmware committed; running " UPD_LOCAL_VERSION);
+    } else {
+        upd_log_outcome(pch, prel.length() ? prel : pend, "failed",
+                        "firmware " + pend + " is not running after reboot (running " UPD_LOCAL_VERSION ")");
+    }
+}
+
+// ---- HTTPS (HTTPClient + WiFiClientSecure, toolchain cert bundle) ----------
+static String upd_channel_url(const char *ch) {
+    return String(UPD_BASE) + "/v1/channel/" + ch;
+}
+static int upd_http_get_text(const String &url, String &out) {
+    out = "";
+    WiFiClientSecure tls;
+    tls.useBuiltinCACertBundle();
+    tls.setHandshakeTimeout(15);
+    tls.setTimeout(15000);
+    HTTPClient http;
+    http.setTimeout(15000);
+    http.setConnectTimeout(10000);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (!http.begin(tls, url)) return -1;
+    http.addHeader("Accept", "application/json");
+    int code = http.GET();
+    if (code == 200) out = http.getString();
+    http.end();
+    USBSerial.printf("[upd] GET %s -> %d (%u B)\n", url.c_str(), code, (unsigned)out.length());
+    return code;
+}
+
+// Stream one file to the SD stage path, hashing as it goes.  The stage file is
+// removed on any failure.  Success means: exactly `expect` bytes, sha256 match.
+static bool upd_download(const String &url, const String &stage, const String &sha_hex,
+                         uint32_t expect, String &err) {
+    if (SD_MMC.exists(stage.c_str())) SD_MMC.remove(stage.c_str());
+    wb_make_parents(stage.c_str());
+    File f = SD_MMC.open(stage.c_str(), FILE_WRITE);
+    if (!f) { err = "cannot write " + stage; return false; }
+    WiFiClientSecure tls;
+    tls.useBuiltinCACertBundle();
+    tls.setHandshakeTimeout(15);
+    tls.setTimeout(20000);
+    HTTPClient http;
+    http.setTimeout(20000);
+    http.setConnectTimeout(10000);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (!http.begin(tls, url)) { f.close(); SD_MMC.remove(stage.c_str()); err = "bad url"; return false; }
+    int code = http.GET();
+    if (code != 200) {
+        http.end(); f.close(); SD_MMC.remove(stage.c_str());
+        err = String("HTTP ") + code;
+        USBSerial.printf("[upd] GET %s -> %d\n", url.c_str(), code);
+        return false;
+    }
+    NetworkClient *st = http.getStreamPtr();
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    uint8_t buf[4096];
+    uint32_t got = 0, last = millis(), last_ui = 0, last_sp = 0, t_start = millis();
+    bool io_ok = true;
+    while (got < expect) {
+        size_t want = (size_t)(expect - got);
+        if (want > sizeof(buf)) want = sizeof(buf);
+        int n = 0;
+        if (st) {
+            int avail = st->available();
+            if (avail > 0) n = st->read(buf, (avail < (int)want) ? avail : (int)want);
+        }
+        if (n > 0) {
+            mbedtls_sha256_update(&ctx, buf, (size_t)n);
+            if (f.write(buf, (size_t)n) != (size_t)n) { io_ok = false; err = "card write failed"; break; }
+            got += (uint32_t)n;
+            last = millis();
+            if (last - last_ui >= 100) {
+                last_ui = last;
+                upd_bar(got, expect);
+                upd_bytes(got, expect);
+            }
+            // Speed and ETA only when the measurement is real: at least 2 s
+            // of transfer and at least 32 KB moved.
+            if (last - t_start >= 2000 && got >= 32768U && last - last_sp >= 250) {
+                last_sp = last;
+                uint32_t el = last - t_start;
+                uint32_t rate = (uint32_t)(((uint64_t)got * 1000ULL) / el);
+                uint32_t left = expect - got;
+                uint32_t eta = rate ? (uint32_t)((left + rate - 1) / rate) : 0;
+                if (g_upd_speed) {
+                    char sb[64];
+                    snprintf(sb, sizeof(sb), "%lu KB/s, ETA %lu s",
+                             (unsigned long)(rate / 1024UL), (unsigned long)eta);
+                    lv_label_set_text(g_upd_speed, sb);
+                }
+            }
+        } else {
+            if (!st || (!st->connected() && st->available() <= 0)) break;
+            if (millis() - last > 15000) { io_ok = false; err = "download timed out"; break; }
+            upd_pump(20);
+        }
+    }
+    http.end();
+    f.close();
+    uint8_t sha_got[32];
+    memset(sha_got, 0, sizeof(sha_got));
+    if (io_ok && got == expect) mbedtls_sha256_finish(&ctx, sha_got);
+    mbedtls_sha256_free(&ctx);
+    if (!io_ok || got != expect) {
+        if (!err.length()) {
+            char b[64]; snprintf(b, sizeof(b), "size mismatch (got %lu of %lu)",
+                                 (unsigned long)got, (unsigned long)expect);
+            err = b;
+        }
+        SD_MMC.remove(stage.c_str());
+        return false;
+    }
+    uint8_t sha_want[32];
+    upd_hex_to_bytes(sha_hex, sha_want);
+    if (memcmp(sha_got, sha_want, 32) != 0) {
+        err = "sha256 mismatch";
+        SD_MMC.remove(stage.c_str());
+        return false;
+    }
+    USBSerial.printf("[upd] verified %s %lu B sha256 ok\n", stage.c_str(), (unsigned long)got);
+    return true;
+}
+
+// ---- SD helpers ------------------------------------------------------------
+static bool upd_copy_file(const String &src, const String &dst, String &err) {
+    if (SD_MMC.exists(dst.c_str())) SD_MMC.remove(dst.c_str());
+    wb_make_parents(dst.c_str());
+    File in = SD_MMC.open(src.c_str(), FILE_READ);
+    if (!in) { err = "cannot read " + src; return false; }
+    File out = SD_MMC.open(dst.c_str(), FILE_WRITE);
+    if (!out) { in.close(); err = "cannot write " + dst; return false; }
+    uint8_t buf[4096];
+    bool ok = true;
+    for (;;) {
+        int n = in.read(buf, sizeof(buf));
+        if (n <= 0) break;
+        if (out.write(buf, (size_t)n) != (size_t)n) { ok = false; break; }
+    }
+    in.close();
+    out.close();
+    if (!ok) { err = "copy failed: " + dst; SD_MMC.remove(dst.c_str()); }
+    return ok;
+}
+static void upd_stage_cleanup() {
+    for (int i = 0; i < g_upd_file_count; i++) {
+        if (g_upd_files[i].launcher) continue;
+        String stage = String(UPD_STAGE_DIR) + "/" + g_upd_files[i].filename;
+        if (SD_MMC.exists(stage.c_str())) SD_MMC.remove(stage.c_str());
+    }
+    if (SD_MMC.exists(UPD_LCH_PART)) SD_MMC.remove(UPD_LCH_PART);
+}
+// Size + sha256 of a file already on the card.
+static bool upd_file_sha_ok(const char *path, const String &sha_hex, uint32_t expect) {
+    File f = SD_MMC.open(path, FILE_READ);
+    if (!f || f.isDirectory()) { if (f) f.close(); return false; }
+    if ((size_t)f.size() != (size_t)expect) { f.close(); return false; }
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    uint8_t buf[4096];
+    for (;;) {
+        int n = f.read(buf, sizeof(buf));
+        if (n <= 0) break;
+        mbedtls_sha256_update(&ctx, buf, (size_t)n);
+    }
+    f.close();
+    uint8_t got[32], want[32];
+    mbedtls_sha256_finish(&ctx, got);
+    mbedtls_sha256_free(&ctx);
+    upd_hex_to_bytes(sha_hex, want);
+    return upd_hex64(sha_hex) && memcmp(got, want, 32) == 0;
+}
+
+// ---- manifest fetch ---------------------------------------------------------
+static bool upd_fetch_manifest(String &err) {
+    const String sel = g_upd_ch_sel;
+    String chJson;
+    int code = upd_http_get_text(upd_channel_url(sel.c_str()), chJson);
+    if (code != 200) {
+        err = code > 0 ? String("Update server error (HTTP ") + code + ")."
+                       : String("Cannot reach the update server.");
+        return false;
+    }
+    String ch = upd_field_str(chJson, "channel");
+    ch.toLowerCase();
+    if (ch.length() && ch != sel) {
+        err = "Server channel is " + ch + ", not " + sel + ". Refused.";
+        return false;
+    }
+    const String latest = upd_field_str(chJson, "latest_release");
+    String relJson;
+    code = upd_http_get_text(upd_channel_url(sel.c_str()) + "/release", relJson);
+    if (code != 200) {
+        err = code > 0 ? String("Release manifest error (HTTP ") + code + ")."
+                       : String("Cannot reach the update server.");
+        return false;
+    }
+    String mch = upd_field_str(relJson, "channel");
+    mch.toLowerCase();
+    if (mch.length() && mch != sel) {
+        err = "Release channel is " + mch + ", not " + sel + ". Refused.";
+        return false;
+    }
+    g_upd_file_count = 0;
+    g_upd_release = upd_field_str(relJson, "release");
+    if (!g_upd_release.length()) g_upd_release = upd_field_str(relJson, "name");
+    if (!g_upd_release.length()) g_upd_release = latest;
+    g_upd_notes = upd_field_str(relJson, "release_notes");
+    if (!g_upd_notes.length()) g_upd_notes = upd_field_str(relJson, "notes");
+    if (!g_upd_notes.length()) g_upd_notes = upd_field_str(relJson, "description");
+    if (!upd_parse_files(relJson)) {
+        err = "Release manifest has no files.";
+        return false;
+    }
+    String why;
+    if (!upd_manifest_ok(why)) {
+        err = "Manifest refused: " + why;
+        return false;
+    }
+    String have = upd_installed_ver_get();
+    if (!upd_parse_ver(have, g_upd_ver_now)) {
+        err = "Cannot read the installed version: " + have;
+        return false;
+    }
+    if (!upd_parse_ver(g_upd_release, g_upd_ver_new)) {
+        err = "Cannot read the release version: " + g_upd_release;
+        return false;
+    }
+    g_upd_available = upd_ver_cmp(g_upd_ver_new, g_upd_ver_now) > 0;
+    return true;
+}
+
+// ---- WiFi -------------------------------------------------------------------
+static bool upd_wifi_ensure() {
+    if (WiFi.status() == WL_CONNECTED) return true;
+    String cs[WIFI_CAND_MAX], cp[WIFI_CAND_MAX];
+    const int nc = wifi_candidates(cs, cp, WIFI_CAND_MAX);
+    const uint32_t budget_end = millis() + 32000;
+    for (int i = 0; i < nc; i++) {
+        if ((int32_t)(millis() - budget_end) >= 0) break;
+        upd_status("Connecting to " + cs[i] + "...");
+        if (wifi_join(cs[i].c_str(), cp[i].c_str(), 12000)) {
+            g_wifi_connected = true;
+            g_upd_joined_wifi = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- install ----------------------------------------------------------------
+static void upd_show_info();
+static void upd_fail(const String &msg, bool record) {
+    upd_set_state(US_ERROR, msg);
+    if (record) upd_log_outcome(g_upd_ch_sel, g_upd_release, "failed", msg);
+    upd_stage_cleanup();
+    g_upd_last_failed = true;
+    g_upd_busy = false;
+    screen_hold_release();
+    lv_timer_handler();
+}
+static void upd_do_install() {
+    if (g_upd_busy || !g_upd_available || !g_upd_file_count) return;
+    g_upd_locked = true;
+    g_upd_busy = true;
+    g_upd_last_failed = false;
+    screen_hold(600000);
+    if (!g_sd_ok) { upd_fail("No SD card. Insert the card and try again.", false); return; }
+    if (!upd_wifi_ensure()) {
+        upd_fail("No WiFi. Join a network in Settings > Join a network.", true);
+        return;
+    }
+    for (int i = 0; i < g_upd_file_count; i++) g_upd_files[i].result = "pending";
+    // Phase A: download and verify every file before anything is installed.
+    for (int i = 0; i < g_upd_file_count; i++) {
+        UpdFile &f = g_upd_files[i];
+        String stage = f.launcher ? String(UPD_LCH_PART) : (String(UPD_STAGE_DIR) + "/" + f.filename);
+        upd_pkg_set(f.filename);
+        upd_bar(0, f.size);
+        upd_bytes(0, f.size);
+        upd_set_state(US_DOWNLOAD, "Downloading " + f.filename + "...");
+        String url = upd_channel_url(g_upd_ch_sel.c_str()) + "/file/" + upd_url_path(f.url);
+        String derr;
+        if (!upd_download(url, stage, f.sha256, f.size, derr)) {
+            f.result = "failed";
+            upd_fail("Download failed: " + f.filename + ": " + derr + ". Nothing was installed.", true);
+            return;
+        }
+        upd_set_state(US_VERIFY, "Verifying " + f.filename + "...");
+        upd_bar(f.size, f.size);
+        upd_bytes(f.size, f.size);
+        upd_pump(120);
+        if (f.launcher) {
+            if (SD_MMC.exists(UPD_LCH_STAGE)) SD_MMC.remove(UPD_LCH_STAGE);
+            if (!SD_MMC.rename(stage.c_str(), UPD_LCH_STAGE)) {
+                f.result = "failed";
+                upd_fail("Could not stage " + f.filename + " at " UPD_LCH_STAGE ". Nothing was installed.", true);
+                return;
+            }
+            if (!upd_file_sha_ok(UPD_LCH_STAGE, f.sha256, f.size)) {
+                SD_MMC.remove(UPD_LCH_STAGE);
+                f.result = "failed";
+                upd_fail("Staged " UPD_LCH_STAGE " failed the size/hash check. Nothing was installed.", true);
+                return;
+            }
+        } else if (!upd_file_sha_ok(stage.c_str(), f.sha256, f.size)) {
+            SD_MMC.remove(stage.c_str());
+            f.result = "failed";
+            upd_fail("Staged " + f.filename + " failed the size/hash check. Nothing was installed.", true);
+            return;
+        }
+        f.result = "verified";
+    }
+    // Phase B: modules first (/WATCH/bin/), LauncherOS firmware last.
+    bool installed_any = false;
+    int launcher_idx = -1;
+    for (int i = 0; i < g_upd_file_count; i++) {
+        UpdFile &f = g_upd_files[i];
+        if (f.launcher) { launcher_idx = i; continue; }
+        String stage = String(UPD_STAGE_DIR) + "/" + f.filename;
+        upd_pkg_set(f.filename);
+        upd_set_state(US_INSTALL, "Installing " + f.filename + "...");
+        String cerr;
+        if (!upd_copy_file(stage, f.destination, cerr)) {
+            f.result = "failed";
+            upd_fail("Install failed: " + cerr + ". Firmware was not touched.", true);
+            return;
+        }
+        SD_MMC.remove(stage.c_str());
+        f.result = "installed";
+        installed_any = true;
+        USBSerial.printf("[upd] installed %s -> %s (%lu B)\n", f.filename.c_str(),
+                         f.destination.c_str(), (unsigned long)f.size);
+    }
+    if (installed_any) scan_apps();
+
+    if (launcher_idx >= 0) {
+        UpdFile &f = g_upd_files[launcher_idx];
+        upd_pkg_set(f.filename);
+        upd_set_state(US_INSTALL, "Installing LauncherOS firmware...");
+        size_t len = 0;
+        const char *why = nullptr;
+        if (!swap_probe_image(UPD_LCH_STAGE, &len, &why)) {
+            f.result = "failed";
+            upd_fail(String("LauncherOS.bin is not a bootable image: ") +
+                     (why ? why : "bad header") + ". Nothing was flashed.", true);
+            return;
+        }
+        if (bk_phase() != BK_IDLE) {
+            f.result = "failed";
+            upd_fail("A DualBoot swap is in progress. Reboot first.", true);
+            return;
+        }
+        // Replace DualBoot.bin the safe way: temp copy, re-check size + sha256
+        // + image head, then swap it in.  LauncherOS.bin stays as the staged copy.
+        String cerr;
+        if (!upd_copy_file(UPD_LCH_STAGE, UPD_DBTMP, cerr)) {
+            f.result = "failed";
+            upd_fail("Failed: " + cerr + ". Nothing was flashed.", true);
+            return;
+        }
+        if (!upd_file_sha_ok(UPD_DBTMP, f.sha256, f.size)) {
+            SD_MMC.remove(UPD_DBTMP);
+            f.result = "failed";
+            upd_fail("DualBoot.bin copy failed the size/hash check. Nothing was flashed.", true);
+            return;
+        }
+        if (SD_MMC.exists(UPD_DBBIN) && !SD_MMC.remove(UPD_DBBIN)) {
+            SD_MMC.remove(UPD_DBTMP);
+            f.result = "failed";
+            upd_fail("Could not replace /WATCH/DualBoot/DualBoot.bin.", true);
+            return;
+        }
+        if (!SD_MMC.rename(UPD_DBTMP, UPD_DBBIN)) {
+            f.result = "failed";
+            upd_fail("Could not replace /WATCH/DualBoot/DualBoot.bin.", true);
+            return;
+        }
+        f.result = "staged";
+        USBSerial.printf("[upd] LauncherOS.bin -> %s (%lu B), staged copy kept at %s\n",
+                         UPD_DBBIN, (unsigned long)len, UPD_LCH_STAGE);
+        const String pend_ver = upd_ver_str(g_upd_ver_new);
+        upd_pend_set(pend_ver, g_upd_release, g_upd_ch_sel);
+        upd_set_state(US_REBOOT, "Reboot required. Restarting to install the firmware...");
+        upd_log_outcome(g_upd_ch_sel, g_upd_release, "reboot_required",
+                        "staged at " UPD_LCH_STAGE "; installing DualBoot.bin, restarting");
+        upd_pump(400);
+        screen_hold_release();
+        // Same path as the DualBoot flow: boot_prepare() clones this launcher
+        // into ota_0 (rollback copy), reboots into the clone, and bk_install()
+        // writes the image into the factory slot with the "Installing
+        // LauncherOS" / "Launching" screens, checks head + CRC, and boots it.
+        if (!boot_prepare(UPD_DBBIN)) {
+            upd_pend_clear();
+            String msg = g_x_last.length() ? g_x_last : String("Could not start the firmware install.");
+            upd_fail(msg, true);
+            return;
+        }
+        g_upd_busy = false;
+        return;
+    }
+
+    // Modules only: the commit is done, so "complete" is true now.
+    upd_installed_ver_set(upd_installed_ver_get());
+    upd_write_installed(g_upd_ch_sel, upd_installed_ver_get(), true);
+    upd_set_state(US_COMPLETE, "Complete. Update installed.");
+    upd_log_outcome(g_upd_ch_sel, g_upd_release, "complete", "modules installed");
+    g_upd_busy = false;
+    screen_hold_release();
+    upd_show_info();
+    lv_timer_handler();
+}
+
+// ---- check (manual, Update Now) --------------------------------------------
+static void upd_do_check() {
+    if (g_upd_busy) return;
+    g_upd_busy = true;
+    g_upd_locked = false;
+    g_upd_last_failed = false;
+    screen_hold(180000);
+    g_upd_file_count = 0;
+    g_upd_release = "";
+    g_upd_notes = "";
+    g_upd_available = false;
+    if (!g_sd_ok) { upd_fail("No SD card. Insert the card and try again.", false); return; }
+    upd_set_state(US_CHECK, "Checking for updates...");
+    upd_show_info();
+    if (!upd_wifi_ensure()) {
+        upd_fail("No WiFi. Join a network in Settings > Join a network.", false);
+        return;
+    }
+    String err;
+    if (!upd_fetch_manifest(err)) {
+        upd_fail(err, true);
+        return;
+    }
+    upd_mark_checked();
+    upd_show_info();
+    if (g_upd_available) {
+        upd_set_state(US_AVAIL, "Update available. Tap Install.");
+        upd_log_outcome(g_upd_ch_sel, g_upd_release, "update_available", "manual check");
+    } else {
+        upd_set_state(US_UPTODATE, "Up to date.");
+        upd_log_outcome(g_upd_ch_sel, g_upd_release, "up_to_date", "manual check");
+    }
+    g_upd_busy = false;
+    screen_hold_release();
+    lv_timer_handler();
+}
+
+// ---- silent night check -----------------------------------------------------
+// Runs from loop(): 03:00, charger connected, backlight off, at least N days
+// since the last check, Stable channel only.  Any missing prerequisite defers
+// the check (nothing is recorded as checked).
+static void upd_night_service() {
+    if (!g_sd_ok) return;
+    if (g_upd_modal || g_upd_busy || g_upd_night_busy) return;
+    static uint32_t last_chk = 0;
+    uint32_t now = millis();
+    if (last_chk && (uint32_t)(now - last_chk) < 60000UL) return;
+    last_chk = now;
+    if (!upd_night_on()) return;
+    if (!screenIsOff || g_cur_brightness != 0) return;          // backlight must be off
+    if (g_upd_night_next_try && (int32_t)(now - g_upd_night_next_try) < 0) return;
+    struct tm tm;
+    if (!getLocalTime(&tm, 0)) return;
+    if (tm.tm_hour != UPD_NIGHT_HOUR) return;
+    time_t nowt = time(nullptr);
+    if (nowt < (time_t)TIME_VALID_MIN) return;
+    uint32_t last = upd_last_check_get();
+    uint32_t gap = (uint32_t)upd_days_get() * 86400UL;
+    if (last && (uint32_t)nowt - last < gap) return;            // at most every N days
+    bool chg = g_charging;
+    if (!chg && g_has_pmu) chg = g_pmu.isVbusIn();
+    if (!chg) return;                                           // defer: no charger
+
+    g_upd_night_busy = true;
+    g_upd_night_mode = true;
+    g_upd_last_failed = false;
+    pm_activity("night update check");
+    USBSerial.println("[upd] night check: start (Stable)");
+    sd_wake();                                                  // card sleeps while the panel is dark
+    if (!g_sd_ok) {
+        USBSerial.println("[upd] night check deferred: no SD card");
+        g_upd_night_next_try = millis() + UPD_NIGHT_RETRY_MS;
+    } else {
+        g_upd_ch_sel = UPD_CH_DEFAULT;
+        g_upd_locked = false;
+        g_upd_file_count = 0;
+        g_upd_release = "";
+        g_upd_notes = "";
+        g_upd_available = false;
+        String err;
+        if (!upd_wifi_ensure()) {
+            USBSerial.println("[upd] night check deferred: no WiFi");
+            g_upd_night_next_try = millis() + UPD_NIGHT_RETRY_MS;
+        } else {
+            upd_set_state(US_CHECK, "Checking for updates...");
+            if (!upd_fetch_manifest(err)) {
+                USBSerial.printf("[upd] night check deferred: %s\n", err.c_str());
+                upd_log_outcome(UPD_CH_DEFAULT, g_upd_release, "failed", err);
+                g_upd_night_next_try = millis() + UPD_NIGHT_RETRY_MS;
+            } else if (g_upd_available) {
+                USBSerial.printf("[upd] night check: update available: %s\n", g_upd_release.c_str());
+                upd_log_outcome(UPD_CH_DEFAULT, g_upd_release, "update_available", "night check");
+                upd_do_install();                               // may reboot into new firmware
+                if (!g_upd_last_failed) {
+                    upd_mark_checked();
+                    g_upd_night_next_try = 0;
+                } else {
+                    g_upd_night_next_try = millis() + UPD_NIGHT_RETRY_MS;
+                }
+            } else {
+                USBSerial.println("[upd] night check: up to date");
+                upd_mark_checked();
+                upd_log_outcome(UPD_CH_DEFAULT, g_upd_release, "up_to_date", "night check");
+                g_upd_night_next_try = 0;
+            }
+        }
+        if (g_upd_joined_wifi) {
+            g_upd_joined_wifi = false;
+            g_wifi_connected = false;
+            wifi_shutdown();
+        }
+        if (screenIsOff) sd_sleep("night update done");
+        upd_state_color(g_upd_state);
+    }
+    g_upd_night_busy = false;
+    g_upd_night_mode = false;
+}
+
+// Runs from loop(): manual check / install requests and the night check.
+static void upd_service() {
+    if (g_upd_want_install) {
+        g_upd_want_install = false;
+        upd_do_install();
+        return;
+    }
+    if (g_upd_want_check) {
+        g_upd_want_check = false;
+        upd_do_check();
+        return;
+    }
+    upd_night_service();
+}
+
+// ---- panel ------------------------------------------------------------------
+static void upd_show_info() {
+    if (!g_upd_info) return;
+    String info;
+    info += "Channel: " + String(g_upd_ch_sel == "experimental" ? "Experimental" : "Stable") + "\n";
+    info += "Installed: DualCore " + upd_installed_ver_get() + "\n";
+    info += "Latest: " + (g_upd_release.length() ? g_upd_release : String("(not checked)")) + "\n";
+    uint32_t last = upd_last_check_get();
+    if (last) {
+        time_t lt = (time_t)last;
+        struct tm t;
+        localtime_r(&lt, &t);
+        char b[40];
+        snprintf(b, sizeof(b), "Last check: %04d-%02d-%02d %02d:%02d\n",
+                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
+        info += b;
+    }
+    uint32_t total = 0;
+    for (int i = 0; i < g_upd_file_count; i++) total += g_upd_files[i].size;
+    if (g_upd_file_count) {
+        char b[80];
+        snprintf(b, sizeof(b), "Download: %s in %d file(s)\n\n",
+                 upd_size_str(total).c_str(), g_upd_file_count);
+        info += b;
+        if (g_upd_notes.length()) info += g_upd_notes + "\n\n";
+        info += "Files:\n";
+        for (int i = 0; i < g_upd_file_count; i++) {
+            UpdFile &f = g_upd_files[i];
+            snprintf(b, sizeof(b), "  %s (%s)\n    -> ", f.filename.c_str(),
+                     upd_size_str(f.size).c_str());
+            info += b;
+            info += f.launcher ? "/WATCH/DualBoot/LauncherOS.bin -> DualBoot.bin"
+                               : f.destination;
+            info += "\n";
+        }
+    }
+    lv_label_set_text(g_upd_info, info.c_str());
+    lv_timer_handler();
+}
+static void upd_style_channel() {
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = g_upd_ch_btn[i];
+        if (!b) continue;
+        bool sel = (i == 0) == (g_upd_ch_sel == "stable");
+        lv_obj_set_style_bg_color(b, lv_color_hex(sel ? theme_accent() : 0x222222), 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(sel ? theme_accent() : 0x555555), 0);
+        lv_obj_t *l = lv_obj_get_child(b, 0);
+        if (l) lv_obj_set_style_text_color(l, lv_color_hex(sel ? 0x000000 : 0xDDDDDD), 0);
+    }
+    lv_timer_handler();
+}
+static void upd_close_cb(lv_event_t *) {
+    if (g_upd_busy) return;
+    if (g_upd_modal) {
+        lv_obj_del(g_upd_modal);
+        g_upd_modal = nullptr; g_upd_state_lbl = nullptr; g_upd_status = nullptr;
+        g_upd_info = nullptr; g_upd_bar = nullptr; g_upd_pct = nullptr;
+        g_upd_pkg = nullptr; g_upd_bytes = nullptr; g_upd_speed = nullptr;
+        g_upd_install = nullptr;
+        g_upd_ch_btn[0] = nullptr; g_upd_ch_btn[1] = nullptr;
+    }
+    screen_hold_release();
+    if (g_upd_joined_wifi) {
+        g_upd_joined_wifi = false;
+        g_wifi_connected = false;
+        wifi_shutdown();
+    }
+}
+static void upd_install_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (g_upd_busy || !g_upd_available || g_upd_locked) return;
+    g_upd_want_install = true;
+}
+static void upd_ch_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (g_upd_busy || g_upd_locked) return;
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    const char *ch = idx ? "experimental" : "stable";
+    if (g_upd_ch_sel == ch) return;
+    g_upd_ch_sel = ch;
+    upd_style_channel();
+    g_upd_want_check = true;                 // loop() runs the check outside LVGL events
+}
+static lv_obj_t *upd_mk_btn(lv_obj_t *parent, const char *txt, int x_ofs,
+                            lv_event_cb_t cb, void *ud) {
+    lv_obj_t *b = lv_btn_create(parent);
+    lv_obj_set_size(b, (LCD_WIDTH - 50) / 2, 36);
+    lv_obj_align(b, x_ofs < 0 ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, x_ofs, 38);
+    lv_obj_set_style_radius(b, 14, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x222222), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x555555), 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(0xDDDDDD), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+    return b;
+}
+static void upd_open_and_check() {
+    if (g_upd_modal) return;
+    g_upd_release = ""; g_upd_notes = ""; g_upd_file_count = 0; g_upd_available = false;
+    g_upd_locked = false;
+    g_upd_ch_sel = UPD_CH_DEFAULT;
+
+    lv_obj_t *ov = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(ov);
+    lv_obj_set_size(ov, LCD_WIDTH, LCD_HEIGHT);
+    lv_obj_align(ov, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_style_bg_color(ov, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(ov, 200, 0);
+    lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ov, LV_OBJ_FLAG_CLICKABLE);
+    g_upd_modal = ov;
+
+    lv_obj_t *card = lv_obj_create(ov);
+    lv_obj_set_size(card, LCD_WIDTH - 40, LCD_HEIGHT - 72);
+    lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x111111), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 22, 0);
+    lv_obj_set_style_pad_all(card, 0, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *ttl = lv_label_create(card);
+    lv_label_set_text(ttl, "SOFTWARE UPDATE");
+    lv_obj_set_style_text_color(ttl, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_text_font(ttl, &lv_font_montserrat_16, 0);
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 10);
+
+    g_upd_ch_btn[0] = upd_mk_btn(card, "Stable", 20, upd_ch_cb, (void *)0);
+    g_upd_ch_btn[1] = upd_mk_btn(card, "Experimental", -20, upd_ch_cb, (void *)1);
+    upd_style_channel();
+
+    g_upd_state_lbl = lv_label_create(card);
+    lv_label_set_text(g_upd_state_lbl, upd_state_name(US_IDLE));
+    lv_obj_set_style_text_color(g_upd_state_lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(g_upd_state_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_align(g_upd_state_lbl, LV_ALIGN_TOP_LEFT, 20, 84);
+
+    g_upd_status = lv_label_create(card);
+    lv_label_set_text(g_upd_status, "Starting...");
+    lv_label_set_long_mode(g_upd_status, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_upd_status, LCD_WIDTH - 80);
+    lv_obj_set_style_text_color(g_upd_status, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(g_upd_status, &lv_font_montserrat_12, 0);
+    lv_obj_align(g_upd_status, LV_ALIGN_TOP_LEFT, 20, 108);
+
+    g_upd_pkg = lv_label_create(card);
+    lv_label_set_text(g_upd_pkg, "");
+    lv_obj_set_style_text_color(g_upd_pkg, lv_color_hex(0xBBBBBB), 0);
+    lv_obj_set_style_text_font(g_upd_pkg, &lv_font_montserrat_12, 0);
+    lv_obj_align(g_upd_pkg, LV_ALIGN_TOP_LEFT, 20, 148);
+
+    g_upd_bar = lv_bar_create(card);
+    lv_obj_set_size(g_upd_bar, LCD_WIDTH - 110, 6);
+    lv_obj_align(g_upd_bar, LV_ALIGN_TOP_LEFT, 20, 170);
+    lv_bar_set_range(g_upd_bar, 0, 100);
+    lv_bar_set_value(g_upd_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(0x333333), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(theme_accent()), LV_PART_INDICATOR);
+    g_upd_pct = lv_label_create(card);
+    lv_label_set_text(g_upd_pct, "0%");
+    lv_obj_set_style_text_color(g_upd_pct, lv_color_hex(0xBBBBBB), 0);
+    lv_obj_set_style_text_font(g_upd_pct, &lv_font_montserrat_12, 0);
+    lv_obj_align(g_upd_pct, LV_ALIGN_TOP_RIGHT, -20, 164);
+
+    g_upd_bytes = lv_label_create(card);
+    lv_label_set_text(g_upd_bytes, "");
+    lv_obj_set_style_text_color(g_upd_bytes, lv_color_hex(0x999999), 0);
+    lv_obj_set_style_text_font(g_upd_bytes, &lv_font_montserrat_12, 0);
+    lv_obj_align(g_upd_bytes, LV_ALIGN_TOP_LEFT, 20, 182);
+
+    g_upd_speed = lv_label_create(card);
+    lv_label_set_text(g_upd_speed, "");
+    lv_obj_set_style_text_color(g_upd_speed, lv_color_hex(0x999999), 0);
+    lv_obj_set_style_text_font(g_upd_speed, &lv_font_montserrat_12, 0);
+    lv_obj_align(g_upd_speed, LV_ALIGN_TOP_RIGHT, -20, 182);
+
+    lv_obj_t *sc = lv_obj_create(card);
+    lv_obj_set_size(sc, LCD_WIDTH - 80, LCD_HEIGHT - 72 - 200 - 74);
+    lv_obj_align(sc, LV_ALIGN_TOP_LEFT, 20, 200);
+    lv_obj_set_style_bg_opa(sc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(sc, 0, 0);
+    lv_obj_set_style_pad_all(sc, 0, 0);
+    lv_obj_set_scroll_dir(sc, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(sc, LV_SCROLLBAR_MODE_AUTO);
+    g_upd_info = lv_label_create(sc);
+    lv_label_set_text(g_upd_info, "");
+    lv_label_set_long_mode(g_upd_info, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_upd_info, LCD_WIDTH - 86);
+    lv_obj_set_style_text_color(g_upd_info, lv_color_hex(0xCCCCCC), 0);
+    lv_obj_set_style_text_font(g_upd_info, &lv_font_montserrat_12, 0);
+
+    lv_obj_t *back = lv_btn_create(card);
+    lv_obj_set_size(back, 130, 48);
+    lv_obj_align(back, LV_ALIGN_BOTTOM_LEFT, 20, -18);
+    lv_obj_set_style_radius(back, 16, 0);
+    lv_obj_set_style_bg_color(back, lv_color_hex(0x222222), 0);
+    lv_obj_set_style_border_color(back, lv_color_hex(0x555555), 0);
+    lv_obj_set_style_border_width(back, 1, 0);
+    lv_obj_set_style_shadow_width(back, 0, 0);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, "Back");
+    lv_obj_set_style_text_color(bl, lv_color_hex(0xDDDDDD), 0);
+    lv_obj_set_style_text_font(bl, &lv_font_montserrat_16, 0);
+    lv_obj_center(bl);
+    lv_obj_add_event_cb(back, upd_close_cb, LV_EVENT_CLICKED, NULL);
+
+    g_upd_install = lv_btn_create(card);
+    lv_obj_set_size(g_upd_install, 130, 48);
+    lv_obj_align(g_upd_install, LV_ALIGN_BOTTOM_RIGHT, -20, -18);
+    lv_obj_set_style_radius(g_upd_install, 16, 0);
+    lv_obj_set_style_bg_color(g_upd_install, lv_color_hex(theme_accent()), 0);
+    lv_obj_set_style_shadow_width(g_upd_install, 0, 0);
+    lv_obj_t *il = lv_label_create(g_upd_install);
+    lv_label_set_text(il, "Install");
+    lv_obj_set_style_text_color(il, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_text_font(il, &lv_font_montserrat_16, 0);
+    lv_obj_center(il);
+    lv_obj_add_event_cb(g_upd_install, upd_install_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(g_upd_install, LV_OBJ_FLAG_HIDDEN);
+    lv_timer_handler();
+
+    upd_show_info();
+    g_upd_want_check = true;                 // loop() runs the check outside LVGL events
+}
+static void cards_open_update_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    upd_open_and_check();
+}
+static void cards_on_night_upd_cb(lv_event_t *e) {
+    lv_obj_t *sw = lv_event_get_target(e);
+    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    upd_night_on_set(on);
+    USBSerial.printf("[upd] night check %s\n", on ? "on" : "off");
+}
+static void cards_on_upd_days_cb(lv_event_t *e) {
+    lv_obj_t *dd = lv_event_get_target(e);
+    uint16_t idx = lv_dropdown_get_selected(dd);
+    if (idx > 5) idx = 3;
+    upd_days_set(kUpdDayChoices[idx]);
+    USBSerial.printf("[upd] night check gap: %d day(s)\n", kUpdDayChoices[idx]);
+}
+
 void setup() {
     USBSerial.begin(115200);
 
@@ -12657,6 +16922,7 @@ void setup() {
         splash_progress(74, "voice model");
         sd_provision_model();                     // runs only when 0x910000 is blank
         splash_progress(82, "scanning apps");    scan_apps();
+        upd_boot_finalize();                      // mark a pending firmware update complete/failed
         splash_progress(88, "categories");       load_categories_txt();
         splash_progress(92, "scanning photos");  scan_photos();
         // Restore the last-used wallpaper index so the watch face -- and
@@ -12680,10 +16946,19 @@ void setup() {
     // Build all three screens once, then cross-fade from the splash into
     // the watch face.  A 260 ms fade reads as "boot finished, here's the
     // watch" rather than a hard cut.
+    wf_init();          // SD font driver + face list + saved active face
+    // Returned from SportOS / SpotifyOS?  Then write the no-switch note
+    // (/DualCore/no_switch.txt, 5 minutes) here, even if that OS did not.
+    wb_noswitch_auto("LauncherOS");
+    wb_os_mark("LauncherOS");
+    // BLE starts at boot only when a phone was connected before
+    // (/DualCore/last_phone.txt).  Otherwise it stays off until Settings.
+    if (wb_boot()) g_ble_toggle = true;
     build_screen_face();
     build_screen_apps();
     build_screen_settings();
     build_screen_battery();
+    build_screen_faces();
     current_screen = SCREEN_FACE;
     lv_scr_load_anim(screens[SCREEN_FACE], LV_SCR_LOAD_ANIM_FADE_ON, 260, 0, false);
     lastTouchMs = millis();
@@ -12698,6 +16973,141 @@ void setup() {
     // and Power Saver, 240 only on Performance) and adopts the panel level the
     // splash already faded up to.
     pm_init();
+}
+
+// ============================================================================
+//  Companion status lines (watch -> phone)
+// ============================================================================
+static const char *wb_scr_name() {
+    if (g_xander_active) return "Xander";
+    if (g_ws_open) return "WiFi";
+    if (time_card_is_open()) return "Clock";
+    if (g_xset_scr && lv_scr_act() == g_xset_scr) return "Xander Setup";
+    switch (current_screen) {
+        case SCREEN_FACE:     return "Face";
+        case SCREEN_APPS:     return "Apps";
+        case SCREEN_SETTINGS: return "Settings";
+        case SCREEN_BATTERY:  return "Battery";
+        case SCREEN_FACES:    return "Watch Faces";
+        case SCREEN_PHOTOS:   return "Photos";
+    }
+    return "Apps";
+}
+
+// Fills the S| line from real values only; unknown fields are left out.
+static bool wb_status_fill(char *buf, size_t n) {
+    int off = snprintf(buf, n, "S");
+    if (off < 0 || off >= (int)n) return false;
+    if (g_has_pmu && g_batt_pct >= 0 && g_batt_pct <= 100 && off + 16 < (int)n)
+        off += snprintf(buf + off, n - (size_t)off, "|batt=%d", (int)g_batt_pct);
+    if (g_has_pmu && off + 10 < (int)n)
+        off += snprintf(buf + off, n - (size_t)off, "|chg=%d", g_charging ? 1 : 0);
+    if (off + 10 < (int)n)
+        snprintf(buf + off, n - (size_t)off, "|scr=%s\n", wb_scr_name());
+    return buf[0] != 0;
+}
+
+// ---- app switch hint prompt (H| line, only when hints are on) --------------
+static lv_obj_t *g_hint_modal = nullptr;
+static char g_hint_to[16] = "";
+
+static void hint_modal_close() {
+    if (g_hint_modal) { lv_obj_del(g_hint_modal); g_hint_modal = nullptr; }
+}
+static void hint_no_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    hint_modal_close();
+}
+static void hint_yes_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    char to[16];
+    strncpy(to, g_hint_to, sizeof(to) - 1);
+    to[sizeof(to) - 1] = 0;
+    hint_modal_close();
+    if (!to[0]) return;
+    if (wb_ieq(to, "SpotifyOS") || wb_ieq(to, "SportOS")) {
+        const char *want = wb_ieq(to, "SpotifyOS") ? "SpotifyOS" : "SportOS";
+        wb_noswitch_clear();
+        int idx = app_resolve(want);
+        if (idx >= 0 && idx < g_app_count) load_app_from_sd(g_apps[idx]);
+        else ptt_flash(String(want) + " is not on the SD card", 1600);
+    }
+}
+
+static void wb_show_hint(const char *to) {
+    if (!to || !to[0] || g_xander_active || g_ws_open) return;
+    const char *label = nullptr;
+    if (wb_ieq(to, "SpotifyOS")) label = "SpotifyOS";
+    else if (wb_ieq(to, "SportOS")) label = "SportOS";
+    else return;                                  // LauncherOS: this firmware
+    if (g_hint_modal) hint_modal_close();
+    strncpy(g_hint_to, label, sizeof(g_hint_to) - 1);
+    g_hint_to[sizeof(g_hint_to) - 1] = 0;
+    if (screenIsOff) screen_on();
+    lastTouchMs = millis();
+    lv_obj_t *scr = lv_scr_act();
+    g_hint_modal = lv_obj_create(scr);
+    lv_obj_remove_style_all(g_hint_modal);
+    lv_obj_set_size(g_hint_modal, LCD_WIDTH, LCD_HEIGHT);
+    lv_obj_align(g_hint_modal, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_style_bg_color(g_hint_modal, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(g_hint_modal, 200, 0);
+    lv_obj_clear_flag(g_hint_modal, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_hint_modal, LV_OBJ_FLAG_CLICKABLE);   // block taps behind
+
+    lv_obj_t *card = lv_obj_create(g_hint_modal);
+    lv_obj_set_size(card, LCD_WIDTH - 70, 230);
+    lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x141414), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 22, 0);
+    lv_obj_set_style_pad_all(card, 20, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *eyebrow = lv_label_create(card);
+    lv_label_set_text(eyebrow, "APP SWITCH HINT");
+    lv_obj_set_style_text_color(eyebrow, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_text_font(eyebrow, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_letter_space(eyebrow, 3, 0);
+    lv_obj_align(eyebrow, LV_ALIGN_TOP_MID, 0, 2);
+
+    char q[48];
+    snprintf(q, sizeof(q), "Switch to %s?", label);
+    lv_obj_t *question = lv_label_create(card);
+    lv_label_set_text(question, q);
+    lv_obj_set_style_text_color(question, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(question, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_align(question, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(question, LCD_WIDTH - 130);
+    lv_obj_align(question, LV_ALIGN_TOP_MID, 0, 40);
+
+    lv_obj_t *no = lv_btn_create(card);
+    lv_obj_set_size(no, 130, 54);
+    lv_obj_align(no, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_set_style_radius(no, 16, 0);
+    lv_obj_set_style_bg_color(no, lv_color_hex(0x242424), 0);
+    lv_obj_set_style_shadow_width(no, 0, 0);
+    lv_obj_t *nl = lv_label_create(no);
+    lv_label_set_text(nl, "No");
+    lv_obj_set_style_text_color(nl, lv_color_hex(0xCCCCCC), 0);
+    lv_obj_set_style_text_font(nl, &lv_font_montserrat_18, 0);
+    lv_obj_center(nl);
+    lv_obj_add_event_cb(no, hint_no_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *yes = lv_btn_create(card);
+    lv_obj_set_size(yes, 130, 54);
+    lv_obj_align(yes, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_obj_set_style_radius(yes, 16, 0);
+    lv_obj_set_style_bg_color(yes, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_shadow_width(yes, 0, 0);
+    lv_obj_t *yl = lv_label_create(yes);
+    lv_label_set_text(yl, "Yes");
+    lv_obj_set_style_text_color(yl, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_text_font(yl, &lv_font_montserrat_18, 0);
+    lv_obj_center(yl);
+    lv_obj_add_event_cb(yes, hint_yes_cb, LV_EVENT_CLICKED, NULL);
 }
 
 // ============================================================================
@@ -12718,6 +17128,10 @@ void loop() {
     // a few seconds of inactivity, which is what was rebooting the watch
     // back into the splash screen every time it dimmed.
     lvgl_pump();
+
+    // BLE link service: status lines, face upload, music updates, auto-off.
+    // Runs every loop, also while the panel is dark.
+    wb_service();
 
     // v1.2: push-to-talk.  Hold BOOT to open the mic, release to run what was
     // heard.  Runs before the swipe/PSU logic so a held button is never treated
@@ -12749,6 +17163,8 @@ void loop() {
             // v2.13: the WiFi screen is modal.  Without this a swipe loaded the
             // launcher screen underneath it, leaving a detached panel that the
             // wake path then restored to the wrong screen.
+        } else if (g_hint_modal) {
+            // App switch hint prompt is modal: only its No / Yes buttons work.
         } else if (time_card_is_open()) {
             // The manual-clock card is modal: it owns every gesture.  Swiping
             // down is the second way out of it (Cancel is the first), which
@@ -12756,6 +17172,10 @@ void loop() {
             if (ev == SWIPE_DOWN) time_card_close(true);
         } else if (current_screen == SCREEN_BATTERY && ev == SWIPE_UP) {
             time_card_open();
+        } else if (current_screen == SCREEN_BATTERY && ev == SWIPE_DOWN) {
+            // Swipe down on the Battery screen opens SOFTWARE UPDATE -- the
+            // same panel as Settings > Update Now, and starts the check.
+            upd_open_and_check();
         } else if (current_screen == SCREEN_FACE && ev == SWIPE_UP) {
             xander_enter();
         } else if (ev == SWIPE_UP) {
@@ -12770,7 +17190,9 @@ void loop() {
             // screens instead of only the two the face happens to allow.
             goto_screen(SCREEN_APPS);
         } else if (ev == SWIPE_LEFT || ev == SWIPE_RIGHT) {
-            if (current_screen == SCREEN_APPS && g_launcher_style == LS_COVERFLOW &&
+            if (current_screen >= SCREEN_FACES) {
+                // Watch Faces opens only from Settings.  Do not cycle out of it.
+            } else if (current_screen == SCREEN_APPS && g_launcher_style == LS_COVERFLOW &&
                 g_cf_count > 1) {
                 if (ev == SWIPE_LEFT)  cf_goto(g_cf_index + 1, true);
                 if (ev == SWIPE_RIGHT) cf_goto(g_cf_index - 1, true);
@@ -12789,6 +17211,9 @@ void loop() {
     // v1.9: the WiFi screen defers its blocking work (scan ~2 s, join ~12 s) to
     // here, never to the tap that asked for it.
     wifi_screen_service();
+
+    // Software update: manual check/install requests and the silent night check.
+    upd_service();
 
     // -------------------------------------------------------------------
     // Side PWR button -- routed through the AXP2101 PMU (not a GPIO).
@@ -12824,6 +17249,7 @@ void loop() {
     static uint32_t tT = 0;
     if (now - tT > 1000) {
         tT = now;
+        wb_tick();      // keep the "Connect to companion" card text current
         if (!screenIsOff) {
             if (current_screen == SCREEN_FACE)    update_face_time();
             if (current_screen == SCREEN_BATTERY) update_battery_screen();
