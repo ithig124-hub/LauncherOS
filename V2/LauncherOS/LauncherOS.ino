@@ -12404,9 +12404,14 @@ static void wifi_screen_close() {
     g_ws_ssid_ta = nullptr;
     g_ws_kb      = nullptr;
     g_ws_open    = false;
+    g_ws_scan_at = 0;                  // cancel queued work so it cannot draw on a closed screen
+    g_ws_join_at = 0;
+    g_ws_view    = 0;
     int back = g_ws_return;
     if (back < 0 || back >= NUM_SCREENS || !screens[back]) back = SCREEN_FACE;
     current_screen = back;
+    lastTouchMs  = millis();
+    g_pending_swipe = SWIPE_NONE;
     lv_scr_load_anim(screens[back], LV_SCR_LOAD_ANIM_FADE_ON, SCREEN_SWITCH_ANIM_MS, 0, false);
 }
 static void wifi_screen_open(int from_screen) {
@@ -12431,6 +12436,13 @@ static void wifi_screen_open(int from_screen) {
 static void wifi_back_cb(lv_event_t *) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
     if (g_ws_view == 1) { g_ws_view = 0; g_ws_msg = ""; wifi_screen_render(); return; }
+    wifi_screen_close();
+}
+// "Back to Clock": leave the WiFi screen for the clock face, wherever it was
+// opened from (Battery button, Settings list, or the Xander command).
+static void wifi_clock_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    g_ws_return = SCREEN_FACE;
     wifi_screen_close();
 }
 static void wifi_scan_cb(lv_event_t *) {
@@ -12750,6 +12762,11 @@ static void wifi_screen_render() {
         x_cbtn(bar, g_ws_passshow ? "Hide" : "Show", 96, theme_accent(), wifi_pass_toggle_cb, 0);
         x_cbtn(bar, LV_SYMBOL_WIFI "  Connect", 178, X_ACCENT, wifi_join_cb, 0);
 
+        // Back to the clock face without leaving the password page first.
+        lv_obj_t *cbk = x_cbtn(g_ws_scr, LV_SYMBOL_LEFT "  Back to Clock", LCD_WIDTH - 40,
+                               X_ACCENT, wifi_clock_cb, 0);
+        lv_obj_align(cbk, LV_ALIGN_TOP_MID, 0, g_ws_ssid_edit ? 248 : 226);
+
         lv_obj_t *kb = lv_keyboard_create(g_ws_scr);
         lv_obj_set_size(kb, LCD_WIDTH, 196);
         lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -12759,8 +12776,9 @@ static void wifi_screen_render() {
         return;
     }
 
-    // 76 clears a two-line message; 146 leaves the Scan/Sync bar its 50 px.
-    lv_obj_t *list = x_list_in(g_ws_scr, 76, LCD_HEIGHT - 146);
+    // 76 clears a two-line message; 204 leaves the Back to Clock button and
+    // the Scan/Sync bar their 50 px each.
+    lv_obj_t *list = x_list_in(g_ws_scr, 76, LCD_HEIGHT - 204);
     if (g_ws_view == 2) {
         x_group_hdr(list, "WORKING");
         x_wraplbl(list, "Hold still - the radio is busy.",
@@ -12828,6 +12846,11 @@ static void wifi_screen_render() {
     lv_obj_set_style_pad_column(bar, 8, 0);
     x_cbtn(bar, LV_SYMBOL_WIFI "  Scan", (LCD_WIDTH - 46) / 2, X_ACCENT, wifi_scan_cb, 0);
     x_cbtn(bar, LV_SYMBOL_REFRESH "  Sync time", (LCD_WIDTH - 46) / 2, theme_primary(), wifi_sync_cb, 0);
+
+    // Full-width thumb button above Scan/Sync time: closes WiFi and shows the clock face.
+    lv_obj_t *cbk = x_cbtn(g_ws_scr, LV_SYMBOL_LEFT "  Back to Clock", LCD_WIDTH - 20,
+                           X_ACCENT, wifi_clock_cb, 0);
+    lv_obj_align(cbk, LV_ALIGN_BOTTOM_MID, 0, -74);
 }
 // ############################################################################
 // #                        END XANDER v1.0 MODULE                            #
@@ -18327,7 +18350,13 @@ void loop() {
         } else if (g_ws_open) {
             // v2.13: the WiFi screen is modal.  Without this a swipe loaded the
             // launcher screen underneath it, leaving a detached panel that the
-            // wake path then restored to the wrong screen.
+            // wake path then restored to the wrong screen.  A right or down
+            // swipe is "back": the password page returns to the list, any
+            // other view closes the screen instead of trapping the user.
+            if (ev == SWIPE_RIGHT || ev == SWIPE_DOWN) {
+                if (g_ws_view == 1) { g_ws_view = 0; g_ws_msg = ""; wifi_screen_render(); }
+                else wifi_screen_close();
+            }
         } else if (g_hint_modal) {
             // App switch hint prompt is modal: only its No / Yes buttons work.
         } else if (g_upd_modal) {
