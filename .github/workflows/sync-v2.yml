@@ -1,0 +1,27 @@
+name: sync-v2
+on:
+  push:
+    paths:
+      - .github/workflows/sync-v2.yml
+permissions:
+  contents: write
+jobs:
+  sync:
+    if: github.event.head_commit.message == 'Sync V2 LauncherOS 1.0.4 and add build_opt.h'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch, verify, commit
+        run: |
+          set -euo pipefail
+          curl -fsSL -A 'Mozilla/5.0' 'https://pomf2.lain.la/f/d3n0ilx3.ino' -o /tmp/LauncherOS.ino
+          echo 'a3b2df6f72f8d6add5bdb4f67ec45a738f10b3a1d591dd6b65421073330b0a53  /tmp/LauncherOS.ino' | sha256sum -c -
+          printf '%s\n' '-fno-exceptions' '-fno-unwind-tables' '-fno-asynchronous-unwind-tables' > /tmp/build_opt.h
+          echo '1ea7173feea37f59c314d0e9428c81fd266d90a45c5802bd01004e66a40d1bb0  /tmp/build_opt.h' | sha256sum -c -
+          cp /tmp/LauncherOS.ino V2/LauncherOS/LauncherOS.ino
+          cp /tmp/build_opt.h V2/LauncherOS/build_opt.h
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add V2/LauncherOS/LauncherOS.ino V2/LauncherOS/build_opt.h
+          git commit -m 'Update V2 LauncherOS to 1.0.4 and add build_opt.h'
+          git push origin HEAD:main
