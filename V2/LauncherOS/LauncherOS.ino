@@ -405,16 +405,21 @@ HWCDC USBSerial;
 // BootRec &, so this type has to be nameable above that point.  Left down beside
 // the engine it fails the whole sketch with "'BootRec' does not name a type".
 #define BK_NS        "dualboot"
-#define BK_SV        1
+#define BK_SV        2            // v2.16: the record now carries the kind
 #define BK_ATT_OTA   2            // budget for otadata-only phases
 #define BK_ATT_WRITE 3            // budget for write phases
+#define NEXTBOOT_FILE "/WATCH/nextboot.txt"   // v2.16: SD marker, outside /WATCH/DualBoot/
 
 enum : uint8_t { BK_IDLE = 0, BK_PREPARED, BK_ARMED, BK_INSTALLING, BK_INSTALLED };
+// v2.16: which operation owns the transaction.  The launcher update and the
+// DualBoot switch are two separate entry points with two separate images.
+enum : uint8_t { BK_KIND_NONE = 0, BK_KIND_LAUNCHER, BK_KIND_DUALBOOT };
 enum : uint8_t {
     BK_WHY_NONE = 0, BK_WHY_NO_CARD, BK_WHY_NO_IMAGE, BK_WHY_BAD_IMAGE,
     BK_WHY_BATTERY, BK_WHY_CLONE_UNBOOTABLE, BK_WHY_ORPHAN_HOME,
     BK_WHY_WRITE, BK_WHY_VERIFY, BK_WHY_BOOTSLOT,
-    BK_WHY_RB_VERIFY, BK_WHY_RB_WRITE, BK_WHY_RESUME
+    BK_WHY_RB_VERIFY, BK_WHY_RB_WRITE, BK_WHY_RESUME,
+    BK_WHY_MARKER, BK_WHY_NOT_DUALBOOT
 };
 
 //  Forward declarations for the Xander record types.  The Arduino builder
@@ -426,6 +431,7 @@ struct XArticle;
 
 struct BootRec {
     uint8_t  phase = BK_IDLE;
+    uint8_t  kind  = BK_KIND_NONE;    // v2.16: 1 = launcher update, 2 = DualBoot switch
     uint32_t tx = 0, ilen = 0, icrc = 0, clen = 0, ccrc = 0;
     uint8_t  att = 0, why = BK_WHY_NONE;
     String   path;
@@ -9548,7 +9554,8 @@ static void swap_arm_back();
 static bool swap_abort(const char *why);
 static void swap_service();
 static void boot_resolve();
-static bool boot_prepare(const char *path);
+static bool bk_prepare_image(const char *path, uint8_t kind);
+static bool dualboot_switch_install(const char *img);
 static bool swap_back_to_dualboot(const char *bin_on_card, const char **why);
 static void x_open_article(int i);
 static void x_puz_grade(int correct);
@@ -14381,6 +14388,42 @@ static const char *swap_pick_image() {
     return nullptr;
 }
 
+// ---- v2.16: the next-boot marker on the SD card ----------------------------
+// /WATCH/nextboot.txt sits outside /WATCH/DualBoot/ and names the firmware the
+// running transaction must install: "launcher" (LauncherOS update) or
+// "dualboot" (DualBoot switch).  It is written ONLY by the two named entry
+// points, just before the reboot, and removed when the boot that resumes the
+// transaction finishes or stops.  The update path never writes "dualboot".
+static const char *bk_kind_name(uint8_t k) {
+    return (k == BK_KIND_LAUNCHER) ? "launcher" :
+           (k == BK_KIND_DUALBOOT) ? "dualboot" : "none";
+}
+static String nextboot_read() {
+    if (!g_sd_ok || !SD_MMC.exists(NEXTBOOT_FILE)) return String("");
+    File f = SD_MMC.open(NEXTBOOT_FILE, FILE_READ);
+    if (!f) return String("");
+    String s = f.readString();
+    f.close();
+    s.trim();
+    if (s.length() > 16) s = s.substring(0, 16);
+    return s;
+}
+static bool nextboot_write(uint8_t kind) {
+    if (!g_sd_ok || kind == BK_KIND_NONE) return false;
+    SD_MMC.remove(NEXTBOOT_FILE);
+    File f = SD_MMC.open(NEXTBOOT_FILE, FILE_WRITE);
+    if (!f) return false;
+    f.print(bk_kind_name(kind));
+    f.close();
+    const String back = nextboot_read();
+    USBSerial.printf("[nextboot] wrote %s='%s' (read back '%s')\n",
+                     NEXTBOOT_FILE, bk_kind_name(kind), back.c_str());
+    return back == bk_kind_name(kind);
+}
+static void nextboot_clear() {
+    if (g_sd_ok && SD_MMC.exists(NEXTBOOT_FILE)) SD_MMC.remove(NEXTBOOT_FILE);
+}
+
 // ---------------------------------------------------------- image checking ---
 // A real ESP32 app image starts with 0xE9 and carries an esp_app_desc_t at 0x20.
 static bool swap_head_ok(const uint8_t *h, const char **why) {
@@ -14436,7 +14479,8 @@ static void swap_flash_progress(size_t done, size_t total, const char *verb) {
 // Stream a file into a partition with raw partition calls.  esp_ota_begin() is
 // not used on purpose: it refuses the running partition and its bookkeeping
 // buys nothing here.
-static bool swap_write_image(const char *path, const esp_partition_t *dst, size_t total) {
+static bool swap_write_image(const char *path, const esp_partition_t *dst, size_t total,
+                             const char *verb = "Installing DualBoot") {
     File f = SD_MMC.open(path, FILE_READ);
     if (!f || f.isDirectory()) { if (f) f.close(); return false; }
     if (!total || total > dst->size) { f.close(); return false; }
@@ -14464,7 +14508,7 @@ static bool swap_write_image(const char *path, const esp_partition_t *dst, size_
         if (esp_partition_write(dst, off, buf, wlen) != ESP_OK) { ok = false; break; }
         off += (size_t)n;
         retry = 0;
-        swap_flash_progress(off, total, "Installing DualBoot");
+        swap_flash_progress(off, total, verb);
     }
     free(buf);
     f.close();
@@ -14562,7 +14606,7 @@ static bool swap_back_to_dualboot(const char *bin_on_card, const char **why) {
         if (why) *why = "DualBoot.bin is not in WATCH/DualBoot on the card";
         return false;
     }
-    if (!boot_prepare(img)) {
+    if (!dualboot_switch_install(img)) {
         if (why) *why = g_x_last.length() ? g_x_last.c_str() : "the swap did not start";
         return false;
     }
@@ -14626,6 +14670,8 @@ static const char *bk_why_text(uint8_t w) {
     case BK_WHY_RB_VERIFY:        return "rollback copy will not verify";
     case BK_WHY_RB_WRITE:         return "rollback write failed";
     case BK_WHY_RESUME:           return "attempt budget spent";
+    case BK_WHY_MARKER:           return "next-boot marker missing or wrong";
+    case BK_WHY_NOT_DUALBOOT:     return "DualBoot.bin is LauncherOS";
     default:                      return "none";
     }
 }
@@ -14777,10 +14823,43 @@ static bool bk_copy_slot(const esp_partition_t *src, const esp_partition_t *dst,
     free(buf);
     return ok;
 }
+// Exact length of the app image at the start of a slot: header + segments +
+// checksum + padding, plus the 32-byte appended SHA256 when the header says
+// it is there.  used_span() scans the whole slot, so stale bytes above a
+// smaller image (left by an older, larger build) made it report more than the
+// 4 MB ota_0 slot and the launcher clone was refused.  The image itself is
+// what has to fit, not the leftover flash behind it.
+static uint32_t bk_image_len(const esp_partition_t *p) {
+    if (!p) return 0;
+    uint8_t h[24];
+    if (esp_partition_read(p, 0, h, sizeof(h)) != ESP_OK) return 0;
+    if (h[0] != 0xE9) return 0;
+    const uint8_t segs = h[1];
+    if (segs < 1 || segs > 16) return 0;
+    uint32_t off = 24;
+    for (uint8_t i = 0; i < segs; i++) {
+        uint8_t sh[8];
+        if (off + 8u > p->size) return 0;
+        if (esp_partition_read(p, off, sh, sizeof(sh)) != ESP_OK) return 0;
+        const uint32_t dl = (uint32_t)sh[4] | ((uint32_t)sh[5] << 8) |
+                            ((uint32_t)sh[6] << 16) | ((uint32_t)sh[7] << 24);
+        off += 8u;
+        if (dl > p->size || off + dl > p->size) return 0;
+        off += (dl + 3u) & ~3u;
+    }
+    off += 1u;                                   // checksum byte
+    off = (off + 15u) & ~15u;                    // 16-byte alignment
+    if (h[23]) {                                 // appended SHA256
+        if (off + 32u > p->size) return 0;
+        off += 32u;
+    }
+    return off;
+}
 static bool bk_clone_self(const esp_partition_t *self, const esp_partition_t *dst,
                           uint32_t &clen_out, uint32_t &ccrc_out) {
     if (!self || !dst || self == dst) return false;
-    const uint32_t total = used_span(self);
+    uint32_t total = bk_image_len(self);
+    if (!total) total = used_span(self);
     if (!total || total > dst->size) return false;
     if (!bk_copy_slot(self, dst, total)) return false;
     clen_out = total;
@@ -14788,10 +14867,82 @@ static bool bk_clone_self(const esp_partition_t *self, const esp_partition_t *ds
     return ccrc_out != 0;
 }
 
+// ---- v2.16: is this card image a copy of LauncherOS? -----------------------
+// The app descriptor is the same in every Arduino build of this core (project
+// "arduino-lib-builder", version "6671d0b"), so the name cannot tell the two
+// firmwares apart.  Two checks can:
+//   1. same length and CRC32 as the image in the running launcher slot;
+//   2. SHA-256 equal to a published LauncherOS firmware build.
+// The DualBoot switch refuses such a file before a single flash byte is erased.
+static const char *const kLauncherSha[] = {
+    "8f2386808434546f3ad9b7b6edad2913f5ab7b960ffdca2f0943f0e48469c263",  // 1.0.2
+    "4a8322a2f73e0e694d48655ec068a7dcb04597b627a41c6454cdc847367f25fa",  // 1.0.3
+    "ed4983863c89c46b6edd7293dc2bf207baf2575801b209326e6b9861dc417627",  // 1.0.4
+};
+static bool bk_launcher_file(const char *path, String &why) {
+    if (!path || !path[0]) return false;
+    // 1. the image in the running launcher slot, byte for byte
+    const esp_partition_t *self = esp_ota_get_running_partition();
+    const uint32_t rlen = bk_image_len(self);
+    File f = SD_MMC.open(path, FILE_READ);
+    if (!f || f.isDirectory()) { if (f) f.close(); return false; }
+    const uint32_t flen = (uint32_t)f.size();
+    f.close();
+    if (rlen && flen == rlen && bk_crc_file(path, nullptr) == bk_crc_slot(self, rlen)) {
+        why = "same bytes as the running launcher";
+        USBSerial.printf("[swap] card image %s is the running launcher\n", path);
+        return true;
+    }
+    // 2. a published LauncherOS build
+    File g = SD_MMC.open(path, FILE_READ);
+    if (!g) return false;
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) { g.close(); return false; }
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    for (;;) {
+        const int n = g.read(buf, 4096);
+        if (n <= 0) break;
+        mbedtls_sha256_update(&ctx, buf, (size_t)n);
+        (void)esp_task_wdt_reset();
+    }
+    uint8_t got[32];
+    mbedtls_sha256_finish(&ctx, got);
+    mbedtls_sha256_free(&ctx);
+    free(buf);
+    g.close();
+    char hex[65];
+    for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", got[i]);
+    hex[64] = 0;
+    for (unsigned i = 0; i < sizeof(kLauncherSha) / sizeof(kLauncherSha[0]); i++)
+        if (strcmp(hex, kLauncherSha[i]) == 0) {
+            why = "published LauncherOS firmware";
+            USBSerial.printf("[swap] card image %s is LauncherOS (sha256 %s)\n", path, hex);
+            return true;
+        }
+    USBSerial.printf("[swap] card image %s sha256=%s (not LauncherOS)\n", path, hex);
+    return false;
+}
+static bool bk_dualboot_image_ok(const char *path, String &why) {
+    size_t len = 0;
+    const char *w = nullptr;
+    if (!swap_probe_image(path, &len, &w)) {
+        why = String("DualBoot.bin will not boot: ") + (w ? w : "bad image");
+        return false;
+    }
+    String lw;
+    if (bk_launcher_file(path, lw)) {
+        why = String("DualBoot.bin is LauncherOS, not DualBoot (") + lw + ")";
+        return false;
+    }
+    return true;
+}
+
 static uint32_t bk_rec_crc(const BootRec &r) {
-    char line[288];               // 160-char path + 5 x 10-digit fields + markers
-    snprintf(line, sizeof(line), "%d|%d|%lu|%lu|%lu|%lu|%lu|%d|%d|%s",
-             (int)BK_SV, (int)r.phase,
+    char line[304];               // 160-char path + fields + markers
+    snprintf(line, sizeof(line), "%d|%d|%d|%lu|%lu|%lu|%lu|%lu|%d|%d|%s",
+             (int)BK_SV, (int)r.phase, (int)r.kind,
              (unsigned long)r.tx, (unsigned long)r.ilen, (unsigned long)r.icrc,
              (unsigned long)r.clen, (unsigned long)r.ccrc,
              (int)r.att, (int)r.why, r.path.c_str());
@@ -14801,6 +14952,7 @@ static bool bk_rec_load(BootRec &r) {
     g_swapNvs.begin(BK_NS, true);
     const uint8_t sv = g_swapNvs.getUChar("sv", 0);
     r.phase = g_swapNvs.getUChar("st", 0);
+    r.kind  = g_swapNvs.getUChar("kind", 0);
     r.tx    = g_swapNvs.getULong("tx", 0);
     r.ilen  = g_swapNvs.getULong("ilen", 0);
     r.icrc  = g_swapNvs.getULong("icrc", 0);
@@ -14813,6 +14965,7 @@ static bool bk_rec_load(BootRec &r) {
     g_swapNvs.end();
     if (sv != BK_SV) return false;                // torn or foreign record
     if (r.phase > BK_INSTALLED) return false;     // nonsense phase
+    if (r.kind > BK_KIND_DUALBOOT) return false;  // nonsense kind
     if (r.path.length() > 160) return false;
     if (rcrc != bk_rec_crc(r)) return false;      // payload does not match
     return true;
@@ -14820,6 +14973,7 @@ static bool bk_rec_load(BootRec &r) {
 static void bk_rec_save(BootRec &r) {
     g_swapNvs.begin(BK_NS, false);
     g_swapNvs.putUChar("sv", 0);                  // invalid while we write
+    g_swapNvs.putUChar("kind", r.kind);
     g_swapNvs.putULong("tx", r.tx);
     g_swapNvs.putString("path", r.path);
     g_swapNvs.putULong("ilen", r.ilen);
@@ -14835,11 +14989,12 @@ static void bk_rec_save(BootRec &r) {
 }
 static void bk_rec_clear() {
     g_swapNvs.begin(BK_NS, false);
-    static const char *k[] = { "sv", "st", "tx", "path", "ilen", "icrc",
+    static const char *k[] = { "sv", "st", "kind", "tx", "path", "ilen", "icrc",
                                "clen", "ccrc", "att", "why", "rcrc",
                                "lswap", "lpath", "ltry", "lfrom" };  // legacy tail
     for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) g_swapNvs.remove(k[i]);
     g_swapNvs.end();
+    nextboot_clear();          // v2.16: the marker lives exactly as long as the transaction
 }
 static uint8_t bk_phase() {
     BootRec r;
@@ -14859,6 +15014,18 @@ static void bk_rollback(BootRec &r) {
                      (unsigned long)r.tx, bk_phase_name(r.phase), bk_why_text(r.why));
     ptt_flash("Putting the launcher back", 1600);
     const char *why = nullptr;
+    // v2.16: if the new image already landed in HOME and verifies, do not
+    // overwrite it with the launcher copy -- aim the boot slot at it again.
+    if (bk_verified(home, r.ilen, r.icrc, nullptr) && swap_commit(home)) {
+        bk_rec_clear();
+        USBSerial.printf("[lswap] tx=%lu kind=%s home holds the verified image, otadata -> factory, restarting\n",
+                         (unsigned long)r.tx, bk_kind_name(r.kind));
+        ptt_flash("Launching", 900);
+        lvgl_pump();
+        delay(250);
+        esp_restart();
+        return;
+    }
     if (!bk_verified(transit, r.clen, r.ccrc, &why)) {
         r.why = BK_WHY_RB_VERIFY;                  // do not make it worse
         bk_rec_clear();
@@ -14911,14 +15078,28 @@ static void bk_install(BootRec &r) {
         bk_report(r);
         return;
     }
+    // v2.16: the DualBoot path never writes a LauncherOS copy into HOME.
+    const bool db = (r.kind == BK_KIND_DUALBOOT);
+    if (db) {
+        String lw;
+        if (bk_launcher_file(r.path.c_str(), lw)) {
+            USBSerial.printf("[lswap] tx=%lu refused: %s is LauncherOS (%s)\n",
+                             (unsigned long)r.tx, r.path.c_str(), lw.c_str());
+            r.why = BK_WHY_NOT_DUALBOOT;
+            bk_rollback(r);
+            return;
+        }
+    }
+    const char *verb = db ? "Installing DualBoot" : "Installing LauncherOS";
     r.phase = BK_INSTALLING;                       // commit point before any erase
     r.why   = BK_WHY_NONE;
     bk_rec_save(r);
-    USBSerial.printf("[lswap] tx=%lu phase=ARMED -> INSTALLING  %s  %lu B  crc 0x%08lX\n",
-                     (unsigned long)r.tx, r.path.c_str(),
+    USBSerial.printf("[lswap] tx=%lu kind=%s phase=ARMED -> INSTALLING  %s -> slot %s (%s)  %lu B  crc 0x%08lX\n",
+                     (unsigned long)r.tx, bk_kind_name(r.kind), r.path.c_str(),
+                     swap_boot_name(home), db ? "DualBoot" : "LauncherOS",
                      (unsigned long)r.ilen, (unsigned long)r.icrc);
-    ptt_flash("Installing LauncherOS", 1200);
-    if (!swap_write_image(r.path.c_str(), home, (size_t)r.ilen)) {
+    ptt_flash(verb, 1200);
+    if (!swap_write_image(r.path.c_str(), home, (size_t)r.ilen, verb)) {
         r.why = BK_WHY_WRITE;
         bk_rec_save(r);
         bk_phase_failed(r);
@@ -14944,8 +15125,9 @@ static void bk_install(BootRec &r) {
         return;
     }
     bk_rec_clear();
-    USBSerial.printf("[lswap] tx=%lu otadata -> factory, LauncherOS '%s'\n",
-                     (unsigned long)r.tx, r.path.c_str());
+    USBSerial.printf("[lswap] tx=%lu kind=%s otadata -> slot %s, %s '%s' launched\n",
+                     (unsigned long)r.tx, bk_kind_name(r.kind), swap_boot_name(home),
+                     db ? "DualBoot" : "LauncherOS", r.path.c_str());
     ptt_flash("Launching", 900);
     lvgl_pump();
     delay(250);
@@ -14962,6 +15144,7 @@ static bool bk_migrate_legacy(BootRec &r) {
     r = BootRec();
     r.tx    = (uint32_t)(millis() / 1000u) + 1u;
     r.path  = p;
+    r.kind  = BK_KIND_DUALBOOT;     // v1.x notes only ever came from the switch
     r.why   = BK_WHY_RESUME;
     r.phase = bk_is_home(self) ? (uint8_t)BK_PREPARED : (uint8_t)BK_ARMED;
     if (transit) {
@@ -14982,9 +15165,26 @@ static bool bk_migrate_legacy(BootRec &r) {
 // ---- the resolver: one entry point, called before the UI exists -----------
 static void boot_resolve() {
     BootRec r;
-    const bool have = bk_rec_load(r);
+    bool have = bk_rec_load(r);
     if (!have) {
         if (!bk_migrate_legacy(r)) {
+            // v2.16: no live transaction.  A leftover marker is stale: read it,
+            // act on it, and remove it.  "dualboot" while LauncherOS is running
+            // means the switch did not start DualBoot.
+            if (g_sd_ok) {
+                const String stale = nextboot_read();
+                if (stale.length()) {
+                    const esp_partition_t *s = esp_ota_get_running_partition();
+                    USBSerial.printf("[nextboot] stale marker '%s' cleared (running %s)\n",
+                                     stale.c_str(), swap_boot_name(s));
+                    if (stale == "dualboot" && bk_is_home(s)) {
+                        USBSerial.println("[nextboot] dualboot marker but LauncherOS booted: switch did not take");
+                        ptt_flash("DualBoot did not start", 2200);
+                        lvgl_pump();
+                    }
+                    nextboot_clear();
+                }
+            }
             const esp_partition_t *self = esp_ota_get_running_partition();
             if (bk_is_home(self)) return;          // normal boot; setup anchors
             // IDLE + TRANSIT: the orphaned clone -- record lost, or the old
@@ -15007,11 +15207,31 @@ static void boot_resolve() {
 
     const esp_partition_t *self = esp_ota_get_running_partition();
     const bool in_home = bk_is_home(self);
+    // v2.16: the card marker and the record must name the same firmware before
+    // any flash is written.  Missing or different -> stop and change nothing.
+    {
+        const String nb = nextboot_read();
+        if (nb != bk_kind_name(r.kind)) {
+            USBSerial.printf("[lswap] tx=%lu kind=%s marker='%s' mismatch -> stopping\n",
+                             (unsigned long)r.tx, bk_kind_name(r.kind), nb.c_str());
+            r.why = BK_WHY_MARKER;
+            if (r.phase == BK_INSTALLING || r.phase == BK_INSTALLED) { bk_rollback(r); return; }
+            bk_rec_clear();
+            bk_report(r);
+            if (!in_home && bk_head_ok(bk_home(), nullptr) && swap_commit(bk_home())) {
+                ptt_flash("Switch stopped: card marker mismatch", 1800);
+                lvgl_pump();
+                delay(200);
+                esp_restart();
+            }
+            return;
+        }
+    }
     const uint8_t budget = (r.phase == BK_PREPARED || r.phase == BK_INSTALLED)
                          ? BK_ATT_OTA : BK_ATT_WRITE;
 
-    USBSerial.printf("[lswap] tx=%lu phase=%s running=%s att=%u/%u\n",
-                     (unsigned long)r.tx, bk_phase_name(r.phase),
+    USBSerial.printf("[lswap] tx=%lu kind=%s phase=%s running=%s att=%u/%u\n",
+                     (unsigned long)r.tx, bk_kind_name(r.kind), bk_phase_name(r.phase),
                      in_home ? "factory" : "ota_0",
                      (unsigned)r.att, (unsigned)budget);
     if (r.att >= budget) {
@@ -15108,7 +15328,22 @@ static void boot_resolve() {
 
 // ---- IDLE -> PREPARED: preconditions, clone, record, arm ------------------
 // Runs while executing from HOME.  Nothing is written until every check passes.
-static bool boot_prepare(const char *path) {
+// v2.16: private to the two named entry points (launcher_update_install and
+// dualboot_switch_install).  Each one passes its own kind, image and target.
+static bool bk_prepare_image(const char *path, uint8_t kind) {
+    if (kind != BK_KIND_LAUNCHER && kind != BK_KIND_DUALBOOT) {
+        g_x_last = "Internal error: no switch kind. Nothing was changed.";
+        g_x_orb = 2; x_finish_info();
+        return false;
+    }
+    if (kind == BK_KIND_DUALBOOT) {
+        String dwhy;
+        if (!bk_dualboot_image_ok(path, dwhy)) {
+            g_x_last = String("Switch stopped. ") + dwhy + ". Nothing was changed.";
+            g_x_orb = 2; x_finish_info();
+            return false;
+        }
+    }
     const esp_partition_t *home    = bk_home();
     const esp_partition_t *transit = bk_transit();
     const esp_partition_t *self    = esp_ota_get_running_partition();
@@ -15150,15 +15385,37 @@ static bool boot_prepare(const char *path) {
     BootRec r;
     r.tx    = (uint32_t)(millis() / 1000u) + 1u;
     r.path  = path;
+    r.kind  = kind;
     r.ilen  = (uint32_t)len;
     r.icrc  = icrc;
     r.phase = BK_PREPARED;
-    USBSerial.printf("[lswap] tx=%lu phase=IDLE -> PREPARED  %s  %lu B  crc 0x%08lX\n",
-                     (unsigned long)r.tx, path, (unsigned long)r.ilen,
-                     (unsigned long)r.icrc);
+    USBSerial.printf("[lswap] tx=%lu kind=%s phase=IDLE -> PREPARED  image=%s target slot=%s  %lu B  crc 0x%08lX\n",
+                     (unsigned long)r.tx, bk_kind_name(kind), path, swap_boot_name(home),
+                     (unsigned long)r.ilen, (unsigned long)r.icrc);
     ptt_flash("Moving the launcher aside", 1200);
-    if (!bk_clone_self(home, transit, r.clen, r.ccrc) ||
-        !bk_verified(transit, r.clen, r.ccrc, &why)) {
+    bool transit_ok = bk_clone_self(home, transit, r.clen, r.ccrc) &&
+                      bk_verified(transit, r.clen, r.ccrc, &why);
+    if (!transit_ok) {
+        // A launcher image can be larger than the transit slot (the current
+        // LauncherOS is ~4.25 MB, ota_0 is 4 MB), so the rollback clone does
+        // not fit.  The new image itself fits: boot into it instead of a copy
+        // of ourselves.  It speaks the same transaction and writes DualBoot.bin
+        // into HOME on the next boot, so the install still finishes the same way.
+        r.clen = 0; r.ccrc = 0;
+        const uint32_t span = ((uint32_t)len + 4095u) & ~(uint32_t)4095u;
+        if (len <= transit->size && span <= transit->size &&
+            swap_write_image(path, transit, (size_t)len, "Preparing update") &&
+            bk_verified(transit, (uint32_t)len, icrc, &why)) {
+            r.clen = (uint32_t)len;
+            r.ccrc = icrc;
+            transit_ok = true;
+            USBSerial.printf("[lswap] tx=%lu launcher is larger than the spare slot; new image %u B goes to ota_0\n",
+                             (unsigned long)r.tx, (unsigned)len);
+            ptt_flash("Preparing update", 900);
+            lvgl_pump();
+        }
+    }
+    if (!transit_ok) {
         USBSerial.printf("[lswap] tx=%lu clone failed: %s\n",
                          (unsigned long)r.tx, why ? why : "write");
         r.why = BK_WHY_CLONE_UNBOOTABLE;
@@ -15170,6 +15427,16 @@ static bool boot_prepare(const char *path) {
     }
     USBSerial.printf("[lswap] tx=%lu clone -> ota_0 %lu B  crc ok\n",
                      (unsigned long)r.tx, (unsigned long)r.clen);
+    // v2.16: the SD marker is written here, just before the reboot, and only
+    // with this transaction's kind ("launcher" or "dualboot").
+    if (!nextboot_write(kind)) {
+        r.why = BK_WHY_WRITE;
+        bk_rec_clear();
+        g_x_last = "Could not write " NEXTBOOT_FILE ". Nothing was switched.";
+        g_x_orb = 2; x_finish_info();
+        ptt_flash("Swap failed", 2200);
+        return false;
+    }
     bk_rec_save(r);                                // commit point of PREPARED
     if (!swap_commit(transit)) {
         r.why = BK_WHY_BOOTSLOT;                   // resolver re-arms next boot
@@ -15187,6 +15454,37 @@ static bool boot_prepare(const char *path) {
     delay(250);
     esp_restart();
     return false;
+}
+
+// ---- v2.16: the two named entry points, each with its own image and target --
+// DualBoot switch.  Image: /WATCH/DualBoot/DualBoot.bin (swap_pick_image()).
+// Target: factory (HOME) -- DualBoot's own resolver forces factory, so this
+// and the launcher update both end there; the next-boot marker names which
+// firmware is allowed in it.  This is the ONLY writer of the "dualboot"
+// marker.  It refuses any LauncherOS copy before a flash byte is erased.
+static bool dualboot_switch_install(const char *img) {
+    if (!g_sd_ok) {
+        g_x_last = "No SD card, so I cannot install anything.";
+        g_x_orb = 2; x_finish_info();
+        return false;
+    }
+    const char *path = (img && img[0]) ? img : swap_pick_image();
+    if (!path) {
+        g_x_last = "DualBoot.bin is not in WATCH/DualBoot on the card.";
+        g_x_orb = 2; x_finish_info();
+        return false;
+    }
+    String why;
+    if (!bk_dualboot_image_ok(path, why)) {
+        USBSerial.printf("[swap] refused %s: %s\n", path, why.c_str());
+        g_x_last = String("Switch stopped. ") + why + ". Nothing was changed.";
+        g_x_orb = 2; x_finish_info();
+        ptt_flash("Not DualBoot", 2200);
+        return false;
+    }
+    USBSerial.printf("[swap] DUALBOOT switch: image=%s target slot=%s kind=dualboot\n",
+                     path, swap_boot_name(bk_home()));
+    return bk_prepare_image(path, BK_KIND_DUALBOOT);
 }
 
 // -------------------------------------------------------- voice / UI entry ---
@@ -15214,6 +15512,13 @@ static void swap_arm() {
                    (why ? why : "not an app image") + ".";
         g_x_orb = 2; x_finish_info(); return;
     }
+    String lwhy;
+    if (bk_launcher_file(img, lwhy)) {
+        USBSerial.printf("[swap] refused: %s is LauncherOS (%s)\n", img, lwhy.c_str());
+        g_x_last = "WATCH/DualBoot/DualBoot.bin is LauncherOS, not DualBoot. "
+                   "Copy the real DualBoot.bin to the card and say Dual Boot again.";
+        g_x_orb = 2; x_finish_info(); return;
+    }
     const esp_partition_t *self = esp_ota_get_running_partition();
     const esp_partition_t *dst = swap_other_app(self);
     if (!self || !dst || dst == self || len > dst->size) {
@@ -15230,9 +15535,10 @@ static void swap_arm() {
     g_swapImgPath = img;
     g_swapLastSec = -1;
     pm_activity("slot swap armed");
-    USBSerial.printf("[swap] armed: %s (%u B)\n", img, (unsigned)len);
-    g_x_last = "Installing Dual Boot in 5 s. Say cancel, or any other command, to stop. "
-               "One reboot, about 20 s, do not power off.";
+    USBSerial.printf("[swap] armed: %s (%u B) target slot=factory kind=dualboot\n",
+                     img, (unsigned)len);
+    g_x_last = "Installing DualBoot into the launcher slot in 5 s. Say cancel, or any "
+               "other command, to stop. One reboot, about 20 s, do not power off.";
     g_x_orb = 1; x_finish_info();
 }
 
@@ -15315,7 +15621,7 @@ static void swap_service() {
         return;
     }
     USBSerial.println("[swap] window closed, installing");
-    if (!boot_prepare(img)) {
+    if (!dualboot_switch_install(img)) {
         g_swapBusy = false;
         g_x_last = "Slot swap failed. Nothing was rebooted and the launcher is intact.";
         g_x_orb = 2; x_finish_info();
@@ -15391,8 +15697,11 @@ static void sd_wake() {
 // ============================================================================
 //  SOFTWARE UPDATE -- Stable / Experimental over the DualCore catalogue Worker
 // ----------------------------------------------------------------------------
-//  Settings > Update Now opens the update panel.  The panel has a channel
-//  choice: Stable (default) or Experimental (manual choice only).  Calls:
+//  Settings > Update Now and a swipe down on the Battery screen open the
+//  update panel.  Opening the panel never touches WiFi: only the "Check for
+//  updates" button starts WiFi and the check (and the 03:00 night check, which
+//  is its own WiFi use).  The panel has a channel choice: Stable (default) or
+//  Experimental (manual choice only).  Calls:
 //      GET /v1/channel/<channel>             channel file (R2 DualCore/Latest/<channel>.json)
 //      GET /v1/channel/<channel>/release     release.json (the file release_path names)
 //      GET /v1/channel/<channel>/file/<url>  one file listed in files[]
@@ -15402,15 +15711,17 @@ static void sd_wake() {
 //
 //  Storage contract:
 //   * modules stage in /WATCH/updates/stage/<name> and install to /WATCH/bin/...
-//   * LauncherOS.bin stages at /WATCH/DualBoot/LauncherOS.bin (the verified
-//     copy stays there).  The install path copies it to
-//     /WATCH/DualBoot/DualBoot.tmp, checks size + sha256 + image head, then
-//     replaces /WATCH/DualBoot/DualBoot.bin and calls boot_prepare() -- the
-//     existing DualBoot transaction.  boot_prepare() clones the running
-//     launcher into ota_0 (rollback copy), reboots into the clone, and
-//     boot_resolve() / bk_install() writes the image into the factory slot
-//     with the "Installing LauncherOS" / "Launching" screens, checks its head
-//     and CRC, and reboots into it.  A failed check rolls the old launcher back.
+//   * LauncherOS.bin stages at /WATCH/DualBoot/LauncherOS.bin and is installed
+//     straight from that path by launcher_update_install(): target factory
+//     (HOME), marker /WATCH/nextboot.txt = "launcher".  /WATCH/DualBoot/
+//     DualBoot.bin is the DualBoot firmware and the update never writes it.
+//   * The DualBoot switch is the other entry point, dualboot_switch_install():
+//     image /WATCH/DualBoot/DualBoot.bin, target factory (HOME), marker
+//     "dualboot".  It refuses a file that is a LauncherOS copy.
+//   * Both go through bk_prepare_image(): clone the running launcher into
+//     ota_0 (rollback copy), reboot into the clone, write the image into the
+//     factory slot, check head + CRC, aim the boot slot at factory, reboot.
+//     A failed check rolls the old launcher back.
 //   * every outcome goes to /WATCH/updates/updates.json
 //     (time, channel, release, files, result) and the installed version state
 //     goes to /WATCH/updates/installed.json + NVS.
@@ -15431,13 +15742,36 @@ static void sd_wake() {
 #define UPD_INSTALLED_FILE "/WATCH/updates/installed.json"
 #define UPD_LCH_STAGE      "/WATCH/DualBoot/LauncherOS.bin"
 #define UPD_LCH_PART       "/WATCH/DualBoot/LauncherOS.bin.part"
-#define UPD_DBBIN          "/WATCH/DualBoot/DualBoot.bin"
-#define UPD_DBTMP          "/WATCH/DualBoot/DualBoot.tmp"
+#define UPD_DB_PATH        "/WATCH/DualBoot/DualBoot.bin"   // v2.16: real DualBoot firmware
+#define UPD_DB_BAK         "/WATCH/DualBoot/DualBoot.bak"
 #define UPD_MAX_FILES      12
 #define UPD_MAX_FILE_SIZE  (12UL * 1024UL * 1024UL)
 #define UPD_DEF_DAYS       20
 #define UPD_NIGHT_HOUR     3
 #define UPD_NIGHT_RETRY_MS (30UL * 60000UL)
+#define UPD_SCROLL_Y       294
+#define UPD_SCROLL_H_FULL  116      // no Update Now button: info fills the space
+#define UPD_SCROLL_H_SAVE  72       // Update Now button shown above Back/Check
+
+// ---- v2.16: LauncherOS update entry point ----------------------------------
+// Image: UPD_LCH_STAGE (the staged LauncherOS.bin).  Target: factory (HOME).
+// This is the ONLY writer of the "launcher" marker; it can never write
+// "dualboot" and it never touches /WATCH/DualBoot/DualBoot.bin.
+static bool launcher_update_install() {
+    if (!g_sd_ok) {
+        g_x_last = "No SD card, so I cannot install anything.";
+        g_x_orb = 2; x_finish_info();
+        return false;
+    }
+    if (!SD_MMC.exists(UPD_LCH_STAGE)) {
+        g_x_last = "The downloaded LauncherOS.bin is not on the card.";
+        g_x_orb = 2; x_finish_info();
+        return false;
+    }
+    USBSerial.printf("[upd] LAUNCHER update: image=%s target slot=%s kind=launcher\n",
+                     UPD_LCH_STAGE, swap_boot_name(bk_home()));
+    return bk_prepare_image(UPD_LCH_STAGE, BK_KIND_LAUNCHER);
+}
 
 enum UpdState {
     US_IDLE, US_CHECK, US_UPTODATE, US_AVAIL, US_DOWNLOAD,
@@ -15462,7 +15796,7 @@ static const char *upd_state_name(int s) {
 struct UpdFile {
     String filename, type, component, version, destination, sha256, url, result;
     uint32_t size;
-    bool required, launcher;
+    bool required, launcher, dualboot;
 };
 static UpdFile  g_upd_files[UPD_MAX_FILES];
 static int      g_upd_file_count = 0;
@@ -15482,6 +15816,28 @@ static lv_obj_t *g_upd_modal = nullptr, *g_upd_state_lbl = nullptr, *g_upd_statu
 static lv_obj_t *g_upd_info = nullptr, *g_upd_bar = nullptr, *g_upd_pct = nullptr;
 static lv_obj_t *g_upd_pkg = nullptr, *g_upd_bytes = nullptr, *g_upd_speed = nullptr;
 static lv_obj_t *g_upd_install = nullptr, *g_upd_ch_btn[2] = {nullptr, nullptr};
+static lv_obj_t *g_upd_check = nullptr, *g_upd_scroll = nullptr;
+static lv_obj_t *g_upd_inst_val = nullptr, *g_upd_latest_val = nullptr, *g_upd_last_lbl = nullptr;
+// Update centre pages: 0 home, 1 OS detail, 2 update settings, 3 update logs.
+static lv_obj_t *g_upd_page[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t *g_upd_sub_s = nullptr;                 // hero subtitle
+static lv_obj_t *g_upd_tile_sub[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t *g_upd_dt_title = nullptr, *g_upd_dt_name = nullptr, *g_upd_dt_pill = nullptr;
+static lv_obj_t *g_upd_dt_pill_lbl = nullptr;           // label inside the pill box
+static lv_obj_t *g_upd_dt_meta = nullptr, *g_upd_dt_ver = nullptr, *g_upd_whats = nullptr;
+static lv_obj_t *g_upd_dt_tabs[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t *g_upd_dt_body[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t *g_upd_logs_list = nullptr, *g_upd_sw_night = nullptr, *g_upd_dd_days = nullptr;
+static lv_obj_t *g_upd_clog = nullptr, *g_upd_tile[3] = {nullptr, nullptr, nullptr};
+static int g_upd_lib_total = 0, g_upd_lib_stable = 0, g_upd_lib_exp = 0;
+static bool g_upd_lib_ok = false;
+static int g_upd_page_cur = 0, g_upd_tab_cur = 0;
+static void cards_on_night_upd_cb(lv_event_t *e);
+static void cards_on_upd_days_cb(lv_event_t *e);
+static void upd_show_page(int p);
+static void upd_show_tab(int t);
+static void upd_logs_load();
+static void upd_show_info();
 
 // ---- NVS settings + installed version state --------------------------------
 static const int kUpdDayChoices[] = {1, 7, 14, 20, 30, 60};
@@ -15545,16 +15901,21 @@ static void upd_installed_ver_set(const String &v) {
     g_prefs.putString("upd_ver", v);
     g_prefs.end();
 }
-static void upd_pend_set(const String &ver, const String &rel, const String &ch) {
+static void upd_pend_set(const String &ver, const String &rel, const String &ch,
+                         uint32_t size, const String &sha) {
     g_prefs.begin("dcw", false);
     g_prefs.putString("upd_pend", ver);
     g_prefs.putString("upd_pend_rel", rel);
     g_prefs.putString("upd_pend_ch", ch);
+    g_prefs.putULong("upd_pend_size", (unsigned long)size);
+    g_prefs.putString("upd_pend_sha", sha);
     g_prefs.end();
 }
 static void upd_pend_clear() {
     g_prefs.begin("dcw", false);
     g_prefs.putString("upd_pend", "");
+    g_prefs.putULong("upd_pend_size", 0);
+    g_prefs.putString("upd_pend_sha", "");
     g_prefs.end();
 }
 
@@ -15600,21 +15961,39 @@ static void upd_pkg_set(const String &name) {
     String s = "Package: " + name;
     lv_label_set_text(g_upd_pkg, s.c_str());
 }
+static const char *upd_state_title(int s) {
+    switch (s) {
+        case US_CHECK:    return "Checking...";
+        case US_UPTODATE: return "Up to Date";
+        case US_AVAIL:    return "Update Available";
+        case US_DOWNLOAD: return "Downloading...";
+        case US_VERIFY:   return "Verifying...";
+        case US_INSTALL:  return "Installing...";
+        case US_COMPLETE: return "Complete";
+        case US_REBOOT:   return "Reboot Required";
+        case US_ERROR:    return "Update Error";
+    }
+    return "Update Centre";
+}
 static void upd_state_color(int s) {
-    if (!g_upd_state_lbl) return;
     uint32_t c = 0xFFFFFF;
     if (s == US_ERROR) c = theme_danger();
     else if (s == US_COMPLETE || s == US_REBOOT || s == US_UPTODATE) c = 0x44DD88;
-    lv_obj_set_style_text_color(g_upd_state_lbl, lv_color_hex(c), 0);
+    else if (s == US_AVAIL) c = theme_accent();
+    else if (s == US_CHECK || s == US_DOWNLOAD || s == US_VERIFY || s == US_INSTALL) c = theme_primary();
+    if (g_upd_state_lbl) lv_obj_set_style_text_color(g_upd_state_lbl, lv_color_hex(c), 0);
 }
 static void upd_set_state(int s, const String &msg) {
     g_upd_state = s;
     USBSerial.printf("[upd] state=%s  %s\n", upd_state_name(s), msg.c_str());
     if (g_upd_state_lbl) {
-        lv_label_set_text(g_upd_state_lbl, upd_state_name(s));
+        lv_label_set_text(g_upd_state_lbl, upd_state_title(s));
         upd_state_color(s);
     }
     upd_status(msg);
+    bool working = (s == US_CHECK || s == US_DOWNLOAD || s == US_VERIFY || s == US_INSTALL);
+    if (g_upd_sub_s && (working || s == US_ERROR || s == US_REBOOT || s == US_COMPLETE))
+        lv_label_set_text(g_upd_sub_s, msg.c_str());
     if (s != US_DOWNLOAD) upd_speed_clear();
     if (s != US_DOWNLOAD && s != US_VERIFY && s != US_INSTALL) {
         if (g_upd_pkg) lv_label_set_text(g_upd_pkg, "");
@@ -15624,6 +16003,10 @@ static void upd_set_state(int s, const String &msg) {
     if (g_upd_install) {
         if (s == US_AVAIL && !g_upd_locked) lv_obj_clear_flag(g_upd_install, LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(g_upd_install, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_upd_check) {
+        if (working) lv_obj_add_state(g_upd_check, LV_STATE_DISABLED);
+        else lv_obj_clear_state(g_upd_check, LV_STATE_DISABLED);
     }
     lv_timer_handler();
 }
@@ -15795,10 +16178,16 @@ static bool upd_parse_files(const String &js) {
         f.result      = "pending";
         if (!f.url.length()) f.url = f.filename;
         f.sha256.toLowerCase();
+        // v2.16: the DualBoot firmware is its own kind of file.  It is not
+        // the running firmware and never goes through the launcher swap.
+        f.dualboot = wb_ieq(f.filename.c_str(), "DualBoot.bin") ||
+                     wb_ieq(f.component.c_str(), "DualBoot") ||
+                     wb_ieq(f.type.c_str(), "dualboot") || wb_ieq(f.type.c_str(), "bootloader");
         // The running firmware: LauncherOS.bin (by name, component or type).
-        f.launcher = wb_ieq(f.filename.c_str(), "LauncherOS.bin") ||
-                     wb_ieq(f.component.c_str(), "LauncherOS") ||
-                     wb_ieq(f.type.c_str(), "firmware") || wb_ieq(f.type.c_str(), "launcher");
+        f.launcher = !f.dualboot &&
+                     (wb_ieq(f.filename.c_str(), "LauncherOS.bin") ||
+                      wb_ieq(f.component.c_str(), "LauncherOS") ||
+                      wb_ieq(f.type.c_str(), "firmware") || wb_ieq(f.type.c_str(), "launcher"));
         g_upd_file_count++;
     }
     return g_upd_file_count > 0;
@@ -15813,7 +16202,12 @@ static bool upd_manifest_ok(String &why) {
         if (!upd_hex64(f.sha256)) { why = f.filename + ": bad sha256"; return false; }
         if (f.size < 1024 || f.size > UPD_MAX_FILE_SIZE) { why = f.filename + ": bad size"; return false; }
         if (!upd_safe_rel(f.url)) { why = f.filename + ": bad url"; return false; }
-        if (!f.launcher) {
+        if (f.dualboot) {
+            if (!upd_safe_dest(f.destination) ||
+                !wb_ieq(f.destination.c_str(), UPD_DB_PATH)) {
+                why = f.filename + ": destination is not " UPD_DB_PATH; return false;
+            }
+        } else if (!f.launcher) {
             if (!upd_safe_dest(f.destination)) { why = f.filename + ": bad destination"; return false; }
             if (!f.destination.startsWith("/WATCH/bin/")) { why = f.filename + ": destination is not /WATCH/bin/"; return false; }
         }
@@ -15910,6 +16304,35 @@ static void upd_write_installed(const String &channel, const String &ver, bool m
     if (w) { w.print(out); w.close(); }
     USBSerial.printf("[upd] installed.json: launcher=%s\n", ver.c_str());
 }
+// Read the running app partition and compare its sha256 with the staged image.
+// This proves the new firmware is really running, whatever version string an
+// older build prints.
+static bool upd_running_sha_ok(uint32_t size, const String &sha_hex) {
+    if (size < 1024 || !upd_hex64(sha_hex)) return false;
+    const esp_partition_t *self = esp_ota_get_running_partition();
+    if (!self || size > self->size) return false;
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) return false;
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    uint32_t off = 0;
+    bool ok = true;
+    while (off < size) {
+        const size_t n = (size - off > 4096) ? 4096 : (size_t)(size - off);
+        if (esp_partition_read(self, off, buf, n) != ESP_OK) { ok = false; break; }
+        mbedtls_sha256_update(&ctx, buf, n);
+        off += (uint32_t)n;
+        (void)esp_task_wdt_reset();
+    }
+    free(buf);
+    uint8_t got[32], want[32];
+    mbedtls_sha256_finish(&ctx, got);
+    mbedtls_sha256_free(&ctx);
+    if (!ok) return false;
+    upd_hex_to_bytes(sha_hex, want);
+    return memcmp(got, want, 32) == 0;
+}
 // Called at boot after the SD card is mounted.  A pending firmware update can
 // only be marked complete here, when the new image is really running.
 static void upd_boot_finalize() {
@@ -15917,6 +16340,8 @@ static void upd_boot_finalize() {
     String pend = g_prefs.getString("upd_pend", "");
     String prel = g_prefs.getString("upd_pend_rel", "");
     String pch  = g_prefs.getString("upd_pend_ch", UPD_CH_DEFAULT);
+    String psha = g_prefs.getString("upd_pend_sha", "");
+    uint32_t psize = (uint32_t)g_prefs.getULong("upd_pend_size", 0);
     g_prefs.end();
     if (!pend.length()) return;
     upd_pend_clear();
@@ -15924,14 +16349,15 @@ static void upd_boot_finalize() {
     int a[3], b[3];
     bool same = upd_parse_ver(UPD_LOCAL_VERSION, a) && upd_parse_ver(pend, b) &&
                 upd_ver_cmp(a, b) == 0;
+    if (!same && psha.length()) same = upd_running_sha_ok(psize, psha);
     if (same) {
-        upd_installed_ver_set(UPD_LOCAL_VERSION);
-        upd_write_installed(pch, UPD_LOCAL_VERSION, false);
+        upd_installed_ver_set(pend);
+        upd_write_installed(pch, pend, false);
         upd_log_outcome(pch, prel.length() ? prel : pend, "complete",
-                        "firmware committed; running " UPD_LOCAL_VERSION);
+                        "firmware committed; running " + pend);
     } else {
         upd_log_outcome(pch, prel.length() ? prel : pend, "failed",
-                        "firmware " + pend + " is not running after reboot (running " UPD_LOCAL_VERSION ")");
+                        "firmware " + pend + " is not running after reboot (running " + upd_installed_ver_get() + ")");
     }
 }
 
@@ -15986,12 +16412,20 @@ static bool upd_download(const String &url, const String &stage, const String &s
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts(&ctx, 0);
-    uint8_t buf[4096];
+    // Heap, not stack: the loop task stack is only 8 KB and LVGL runs inside
+    // this loop (upd_pump) while the buffer is live.
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) {
+        http.end(); f.close(); SD_MMC.remove(stage.c_str());
+        mbedtls_sha256_free(&ctx);
+        err = "out of memory";
+        return false;
+    }
     uint32_t got = 0, last = millis(), last_ui = 0, last_sp = 0, t_start = millis();
     bool io_ok = true;
     while (got < expect) {
         size_t want = (size_t)(expect - got);
-        if (want > sizeof(buf)) want = sizeof(buf);
+        if (want > 4096) want = 4096;
         int n = 0;
         if (st) {
             int avail = st->available();
@@ -16028,6 +16462,7 @@ static bool upd_download(const String &url, const String &stage, const String &s
             upd_pump(20);
         }
     }
+    free(buf);
     http.end();
     f.close();
     uint8_t sha_got[32];
@@ -16062,13 +16497,15 @@ static bool upd_copy_file(const String &src, const String &dst, String &err) {
     if (!in) { err = "cannot read " + src; return false; }
     File out = SD_MMC.open(dst.c_str(), FILE_WRITE);
     if (!out) { in.close(); err = "cannot write " + dst; return false; }
-    uint8_t buf[4096];
+    uint8_t *buf = (uint8_t *)malloc(4096);   // heap: keep the loop stack small
+    if (!buf) { in.close(); out.close(); SD_MMC.remove(dst.c_str()); err = "out of memory"; return false; }
     bool ok = true;
     for (;;) {
-        int n = in.read(buf, sizeof(buf));
+        int n = in.read(buf, 4096);
         if (n <= 0) break;
         if (out.write(buf, (size_t)n) != (size_t)n) { ok = false; break; }
     }
+    free(buf);
     in.close();
     out.close();
     if (!ok) { err = "copy failed: " + dst; SD_MMC.remove(dst.c_str()); }
@@ -16090,18 +16527,61 @@ static bool upd_file_sha_ok(const char *path, const String &sha_hex, uint32_t ex
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts(&ctx, 0);
-    uint8_t buf[4096];
+    uint8_t *buf = (uint8_t *)malloc(4096);   // heap: keep the loop stack small
+    if (!buf) { f.close(); mbedtls_sha256_free(&ctx); return false; }
     for (;;) {
-        int n = f.read(buf, sizeof(buf));
+        int n = f.read(buf, 4096);
         if (n <= 0) break;
         mbedtls_sha256_update(&ctx, buf, (size_t)n);
     }
+    free(buf);
     f.close();
     uint8_t got[32], want[32];
     mbedtls_sha256_finish(&ctx, got);
     mbedtls_sha256_free(&ctx);
     upd_hex_to_bytes(sha_hex, want);
     return upd_hex64(sha_hex) && memcmp(got, want, 32) == 0;
+}
+
+// ---- v2.16: DualBoot firmware from the release ------------------------------
+// Separate from the launcher swap: no swap record, no boot slot change, no
+// reboot.  The staged file is verified (size, sha256, bootable image, not a
+// LauncherOS copy) before /WATCH/DualBoot/DualBoot.bin is touched.  The old
+// file is moved to DualBoot.bak and put back if the copy fails.
+static bool upd_install_dualboot(const String &filename, const String &sha_hex,
+                                 uint32_t size, String &err) {
+    const String stage = String(UPD_STAGE_DIR) + "/" + filename;
+    upd_pkg_set(filename);
+    upd_set_state(US_INSTALL, "Installing DualBoot.bin...");
+    if (!upd_file_sha_ok(stage.c_str(), sha_hex, size)) {
+        err = "staged file failed the size/hash check";
+        return false;
+    }
+    String why;
+    if (!bk_dualboot_image_ok(stage.c_str(), why)) {
+        err = why;
+        return false;
+    }
+    if (SD_MMC.exists(UPD_DB_BAK)) SD_MMC.remove(UPD_DB_BAK);
+    const bool had_old = SD_MMC.exists(UPD_DB_PATH);
+    if (had_old && !SD_MMC.rename(UPD_DB_PATH, UPD_DB_BAK)) {
+        err = "cannot move the old file aside";
+        return false;
+    }
+    String cerr;
+    bool ok = upd_copy_file(stage, UPD_DB_PATH, cerr) &&
+              upd_file_sha_ok(UPD_DB_PATH, sha_hex, size);
+    if (!ok) {
+        if (SD_MMC.exists(UPD_DB_PATH)) SD_MMC.remove(UPD_DB_PATH);
+        if (had_old) SD_MMC.rename(UPD_DB_BAK, UPD_DB_PATH);
+        err = cerr.length() ? cerr : String("the written file failed the size/hash check");
+        return false;
+    }
+    if (had_old) SD_MMC.remove(UPD_DB_BAK);
+    SD_MMC.remove(stage.c_str());
+    USBSerial.printf("[upd] installed %s -> %s (%lu B)\n", filename.c_str(),
+                     UPD_DB_PATH, (unsigned long)size);
+    return true;
 }
 
 // ---- manifest fetch ---------------------------------------------------------
@@ -16163,6 +16643,33 @@ static bool upd_fetch_manifest(String &err) {
     return true;
 }
 
+// Library counts for the home tiles and Full Library tile.  Real data from the
+// existing /v1/library route; called only during a manual check (WiFi is up).
+static void upd_fetch_library() {
+    g_upd_lib_ok = false;
+    String js;
+    int code = upd_http_get_text(String(UPD_BASE) + "/v1/library", js);
+    if (code != 200 || js.length() < 20) return;
+    int tot = 0, st = 0, ex = 0;
+    const String key = "\"channel\":";
+    int p = 0;
+    while ((p = js.indexOf(key, p)) >= 0) {
+        int v = p + (int)key.length();
+        while (v < (int)js.length() && (js[v] == ' ' || js[v] == '"')) v++;
+        if (js.startsWith("stable", v)) st++;
+        else if (js.startsWith("experimental", v)) ex++;
+        tot++;
+        p = v + 1;
+    }
+    if (tot > 0) {
+        g_upd_lib_total = tot;
+        g_upd_lib_stable = st;
+        g_upd_lib_exp = ex;
+        g_upd_lib_ok = true;
+        USBSerial.printf("[upd] library: %d entries (%d stable, %d experimental)\n", tot, st, ex);
+    }
+}
+
 // ---- WiFi -------------------------------------------------------------------
 static bool upd_wifi_ensure() {
     if (WiFi.status() == WL_CONNECTED) return true;
@@ -16199,6 +16706,17 @@ static void upd_do_install() {
     g_upd_last_failed = false;
     screen_hold(600000);
     if (!g_sd_ok) { upd_fail("No SD card. Insert the card and try again.", false); return; }
+    // A firmware write erases flash for several seconds: same guard as the
+    // DualBoot flow, so the watch cannot brown out in the middle of it.
+    bool has_launcher = false;
+    for (int i = 0; i < g_upd_file_count; i++) if (g_upd_files[i].launcher) has_launcher = true;
+    if (has_launcher && g_has_pmu && g_batt_pct >= 0 && g_batt_pct < SWAP_MIN_PCT && !g_charging) {
+        char b[96];
+        snprintf(b, sizeof(b), "Battery %d%%. Charge to %d%% or plug in before the update.",
+                 g_batt_pct, SWAP_MIN_PCT);
+        upd_fail(String(b), false);
+        return;
+    }
     if (!upd_wifi_ensure()) {
         upd_fail("No WiFi. Join a network in Settings > Join a network.", true);
         return;
@@ -16242,14 +16760,25 @@ static void upd_do_install() {
             upd_fail("Staged " + f.filename + " failed the size/hash check. Nothing was installed.", true);
             return;
         }
+        if (f.dualboot) {
+            String bwhy;
+            if (!bk_dualboot_image_ok(stage.c_str(), bwhy)) {
+                SD_MMC.remove(stage.c_str());
+                f.result = "failed";
+                upd_fail("DualBoot.bin refused: " + bwhy +
+                         ". Old DualBoot.bin was not changed. Nothing was installed.", true);
+                return;
+            }
+        }
         f.result = "verified";
     }
     // Phase B: modules first (/WATCH/bin/), LauncherOS firmware last.
     bool installed_any = false;
-    int launcher_idx = -1;
+    int launcher_idx = -1, dual_idx = -1;
     for (int i = 0; i < g_upd_file_count; i++) {
         UpdFile &f = g_upd_files[i];
         if (f.launcher) { launcher_idx = i; continue; }
+        if (f.dualboot) { dual_idx = i; continue; }
         String stage = String(UPD_STAGE_DIR) + "/" + f.filename;
         upd_pkg_set(f.filename);
         upd_set_state(US_INSTALL, "Installing " + f.filename + "...");
@@ -16266,6 +16795,20 @@ static void upd_do_install() {
                          f.destination.c_str(), (unsigned long)f.size);
     }
     if (installed_any) scan_apps();
+
+    // v2.16: DualBoot firmware.  Its own function, separate from the launcher
+    // swap.  Only the verified copy replaces /WATCH/DualBoot/DualBoot.bin.
+    if (dual_idx >= 0) {
+        UpdFile &f = g_upd_files[dual_idx];
+        String derr;
+        if (!upd_install_dualboot(f.filename, f.sha256, f.size, derr)) {
+            f.result = "failed";
+            upd_fail("DualBoot.bin was not installed: " + derr +
+                     ". Old DualBoot.bin was kept.", true);
+            return;
+        }
+        f.result = "installed";
+    }
 
     if (launcher_idx >= 0) {
         UpdFile &f = g_upd_files[launcher_idx];
@@ -16284,46 +16827,23 @@ static void upd_do_install() {
             upd_fail("A DualBoot swap is in progress. Reboot first.", true);
             return;
         }
-        // Replace DualBoot.bin the safe way: temp copy, re-check size + sha256
-        // + image head, then swap it in.  LauncherOS.bin stays as the staged copy.
-        String cerr;
-        if (!upd_copy_file(UPD_LCH_STAGE, UPD_DBTMP, cerr)) {
-            f.result = "failed";
-            upd_fail("Failed: " + cerr + ". Nothing was flashed.", true);
-            return;
-        }
-        if (!upd_file_sha_ok(UPD_DBTMP, f.sha256, f.size)) {
-            SD_MMC.remove(UPD_DBTMP);
-            f.result = "failed";
-            upd_fail("DualBoot.bin copy failed the size/hash check. Nothing was flashed.", true);
-            return;
-        }
-        if (SD_MMC.exists(UPD_DBBIN) && !SD_MMC.remove(UPD_DBBIN)) {
-            SD_MMC.remove(UPD_DBTMP);
-            f.result = "failed";
-            upd_fail("Could not replace /WATCH/DualBoot/DualBoot.bin.", true);
-            return;
-        }
-        if (!SD_MMC.rename(UPD_DBTMP, UPD_DBBIN)) {
-            f.result = "failed";
-            upd_fail("Could not replace /WATCH/DualBoot/DualBoot.bin.", true);
-            return;
-        }
+        // Install straight from the staged LauncherOS.bin.  Do not touch
+        // /WATCH/DualBoot/DualBoot.bin: that file is the DualBoot firmware,
+        // and overwriting it with LauncherOS broke the DualBoot switch.
         f.result = "staged";
-        USBSerial.printf("[upd] LauncherOS.bin -> %s (%lu B), staged copy kept at %s\n",
-                         UPD_DBBIN, (unsigned long)len, UPD_LCH_STAGE);
+        USBSerial.printf("[upd] LauncherOS.bin ready at %s (%lu B)\n",
+                         UPD_LCH_STAGE, (unsigned long)len);
         const String pend_ver = upd_ver_str(g_upd_ver_new);
-        upd_pend_set(pend_ver, g_upd_release, g_upd_ch_sel);
+        upd_pend_set(pend_ver, g_upd_release, g_upd_ch_sel, f.size, f.sha256);
         upd_set_state(US_REBOOT, "Reboot required. Restarting to install the firmware...");
         upd_log_outcome(g_upd_ch_sel, g_upd_release, "reboot_required",
-                        "staged at " UPD_LCH_STAGE "; installing DualBoot.bin, restarting");
+                        "installing " UPD_LCH_STAGE ", restarting");
         upd_pump(400);
         screen_hold_release();
-        // Same path as the DualBoot flow: boot_prepare() clones this launcher
-        // into ota_0 (rollback copy), reboots into the clone, and bk_install()
-        // writes the image into the factory slot with the "Installing
-        // LauncherOS" / "Launching" screens, checks head + CRC, and boots it.
-        if (!boot_prepare(UPD_DBBIN)) {
+        // v2.16: the launcher update has its own entry point, its own image
+        // (UPD_LCH_STAGE) and its own marker ("launcher").  It cannot write the
+        // "dualboot" marker and cannot touch DualBoot.bin.
+        if (!launcher_update_install()) {
             upd_pend_clear();
             String msg = g_x_last.length() ? g_x_last : String("Could not start the firmware install.");
             upd_fail(msg, true);
@@ -16367,8 +16887,8 @@ static void upd_do_check() {
         upd_fail(err, true);
         return;
     }
+    upd_fetch_library();
     upd_mark_checked();
-    upd_show_info();
     if (g_upd_available) {
         upd_set_state(US_AVAIL, "Update available. Tap Install.");
         upd_log_outcome(g_upd_ch_sel, g_upd_release, "update_available", "manual check");
@@ -16376,6 +16896,7 @@ static void upd_do_check() {
         upd_set_state(US_UPTODATE, "Up to date.");
         upd_log_outcome(g_upd_ch_sel, g_upd_release, "up_to_date", "manual check");
     }
+    upd_show_info();
     g_upd_busy = false;
     screen_hold_release();
     lv_timer_handler();
@@ -16478,53 +16999,379 @@ static void upd_service() {
 }
 
 // ---- panel ------------------------------------------------------------------
+// Redesigned update centre: 4 pages on one 386x472 card over the watch face.
+//   page 0 home      page 1 OS detail      page 2 update settings      page 3 update logs
+// Every function and setting of the old panel is kept.  Opening the panel,
+// switching pages or switching the channel never touches WiFi: only the
+// "Check for updates" button starts WiFi and the check.
+static lv_obj_t *upd_mk_label(lv_obj_t *parent, const char *txt, const lv_font_t *font,
+                              uint32_t color, int x, int y) {
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_align(l, LV_ALIGN_TOP_LEFT, x, y);
+    return l;
+}
+static lv_obj_t *upd_mk_box(lv_obj_t *parent, int x, int y, int w, int h,
+                            uint32_t bg, uint32_t border, int radius) {
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_set_size(o, w, h);
+    lv_obj_align(o, LV_ALIGN_TOP_LEFT, x, y);
+    lv_obj_set_style_bg_color(o, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(o, lv_color_hex(border), 0);
+    lv_obj_set_style_border_width(o, border ? 1 : 0, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_set_style_shadow_width(o, 0, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
+}
+static lv_obj_t *upd_mk_page(lv_obj_t *card) {
+    lv_obj_t *p = lv_obj_create(card);
+    lv_obj_remove_style_all(p);
+    lv_obj_set_size(p, 386, 472);
+    lv_obj_align(p, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(p, LV_OBJ_FLAG_CLICKABLE);
+    return p;
+}
+static lv_obj_t *upd_mk_back(lv_obj_t *p, lv_event_cb_t cb) {
+    lv_obj_t *b = lv_btn_create(p);
+    lv_obj_set_size(b, 40, 40);
+    lv_obj_align(b, LV_ALIGN_TOP_LEFT, 14, 10);
+    lv_obj_set_style_radius(b, 20, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x161616), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x2E2E2E), 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_pad_all(b, 0, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, LV_SYMBOL_LEFT);
+    lv_obj_set_style_text_color(l, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    return b;
+}
+static lv_obj_t *upd_mk_scroll(lv_obj_t *parent, int x, int y, int w, int h, int radius) {
+    lv_obj_t *sc = lv_obj_create(parent);
+    lv_obj_set_size(sc, w, h);
+    lv_obj_align(sc, LV_ALIGN_TOP_LEFT, x, y);
+    lv_obj_set_style_bg_opa(sc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(sc, 0, 0);
+    lv_obj_set_style_radius(sc, radius, 0);
+    lv_obj_set_style_pad_all(sc, 0, 0);
+    lv_obj_set_scroll_dir(sc, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(sc, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_bg_color(sc, lv_color_hex(theme_accent()), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(sc, 110, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(sc, 3, LV_PART_SCROLLBAR);
+    return sc;
+}
+static void upd_mk_row(lv_obj_t *parent, int y, const char *icon, const char *title,
+                       const char *sub, lv_event_cb_t cb) {
+    lv_obj_t *r = upd_mk_box(parent, 16, y, 354, 48, 0x111111, 0x242424, 15);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(r, lv_color_hex(0x1B1B1B), LV_STATE_PRESSED);
+    upd_mk_label(r, icon, &lv_font_montserrat_16, theme_accent(), 14, 15);
+    upd_mk_label(r, title, &lv_font_montserrat_14, 0xFFFFFF, 46, 6);
+    upd_mk_label(r, sub, &lv_font_montserrat_12, 0x8A8A8A, 46, 25);
+    upd_mk_label(r, LV_SYMBOL_RIGHT, &lv_font_montserrat_16, 0x777777, 324, 15);
+    if (cb) lv_obj_add_event_cb(r, cb, LV_EVENT_CLICKED, NULL);
+}
+
 static void upd_show_info() {
-    if (!g_upd_info) return;
-    String info;
-    info += "Channel: " + String(g_upd_ch_sel == "experimental" ? "Experimental" : "Stable") + "\n";
-    info += "Installed: DualCore " + upd_installed_ver_get() + "\n";
-    info += "Latest: " + (g_upd_release.length() ? g_upd_release : String("(not checked)")) + "\n";
-    uint32_t last = upd_last_check_get();
-    if (last) {
-        time_t lt = (time_t)last;
-        struct tm t;
-        localtime_r(&lt, &t);
-        char b[40];
-        snprintf(b, sizeof(b), "Last check: %04d-%02d-%02d %02d:%02d\n",
-                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
-        info += b;
-    }
+    const String ver = upd_installed_ver_get();
+    bool ch_exp = (g_upd_ch_sel == "experimental");
     uint32_t total = 0;
-    for (int i = 0; i < g_upd_file_count; i++) total += g_upd_files[i].size;
-    if (g_upd_file_count) {
-        char b[80];
-        snprintf(b, sizeof(b), "Download: %s in %d file(s)\n\n",
-                 upd_size_str(total).c_str(), g_upd_file_count);
-        info += b;
-        if (g_upd_notes.length()) info += g_upd_notes + "\n\n";
-        info += "Files:\n";
-        for (int i = 0; i < g_upd_file_count; i++) {
-            UpdFile &f = g_upd_files[i];
-            snprintf(b, sizeof(b), "  %s (%s)\n    -> ", f.filename.c_str(),
-                     upd_size_str(f.size).c_str());
-            info += b;
-            info += f.launcher ? "/WATCH/DualBoot/LauncherOS.bin -> DualBoot.bin"
-                               : f.destination;
-            info += "\n";
+    uint32_t lsz = 0;
+    int mods = 0;
+    for (int i = 0; i < g_upd_file_count; i++) {
+        total += g_upd_files[i].size;
+        if (g_upd_files[i].launcher) lsz = g_upd_files[i].size; else mods++;
+    }
+    String ver_new = ver;
+    if (upd_parse_ver(g_upd_release, g_upd_ver_new)) ver_new = upd_ver_str(g_upd_ver_new);
+    if (g_upd_inst_val) lv_label_set_text(g_upd_inst_val, ("DualCore " + ver).c_str());
+    if (g_upd_latest_val)
+        lv_label_set_text(g_upd_latest_val, g_upd_release.length() ? g_upd_release.c_str() : "Not checked");
+    if (g_upd_last_lbl) {
+        uint32_t last = upd_last_check_get();
+        char b[72];
+        if (last) {
+            time_t lt = (time_t)last;
+            struct tm t;
+            localtime_r(&lt, &t);
+            int h12 = t.tm_hour % 12; if (h12 == 0) h12 = 12;
+            const char *ap = t.tm_hour < 12 ? "AM" : "PM";
+            if (t.tm_hour == UPD_NIGHT_HOUR)
+                snprintf(b, sizeof(b), "Last Check: %d:00 %s (Silent Night Check)", h12, ap);
+            else
+                snprintf(b, sizeof(b), "Last Check: %d:%02d %s (Manual Check)", h12, t.tm_min, ap);
+        } else {
+            snprintf(b, sizeof(b), "Last Check: never");
+        }
+        lv_label_set_text(g_upd_last_lbl, b);
+    }
+    // Hero subtitle while resting (working / error states set it themselves).
+    if (g_upd_sub_s && (g_upd_state == US_IDLE || g_upd_state == US_AVAIL || g_upd_state == US_UPTODATE)) {
+        String sub;
+        if (g_upd_state == US_AVAIL) sub = "DualCore v" + ver_new + "  ·  " + upd_size_str(total);
+        else if (g_upd_state == US_UPTODATE) sub = "DualCore " + ver + " is current";
+        else sub = g_upd_file_count ? (g_upd_release + " ready") : "Tap Check for updates";
+        lv_label_set_text(g_upd_sub_s, sub.c_str());
+    }
+    // Home tiles: real library counts when a check fetched them.
+    if (g_upd_tile_sub[0])
+        lv_label_set_text(g_upd_tile_sub[0], g_upd_lib_ok ? (String(g_upd_lib_stable) + " modules").c_str() : "Select");
+    if (g_upd_tile_sub[1])
+        lv_label_set_text(g_upd_tile_sub[1], g_upd_lib_ok ? (String(g_upd_lib_exp) + " modules").c_str() : "Select");
+    if (g_upd_tile_sub[2])
+        lv_label_set_text(g_upd_tile_sub[2], g_upd_lib_ok ? (String(g_upd_lib_total) + " modules").c_str() : "Library");
+    // Detail card.
+    if (g_upd_dt_title) lv_label_set_text(g_upd_dt_title, "DualCore");
+    if (g_upd_dt_name) {
+        String nm = "DualCore v" + (g_upd_release.length() ? ver_new : ver);
+        lv_label_set_text(g_upd_dt_name, nm.c_str());
+    }
+    if (g_upd_dt_pill) {
+        lv_obj_set_style_bg_color(g_upd_dt_pill, lv_color_hex(ch_exp ? 0x3A2266 : 0x143A24), 0);
+        if (!g_upd_dt_pill_lbl) g_upd_dt_pill_lbl = lv_obj_get_child(g_upd_dt_pill, 0);
+        if (g_upd_dt_pill_lbl) {
+            lv_label_set_text(g_upd_dt_pill_lbl, ch_exp ? "Experimental" : "Stable");
+            lv_obj_set_style_text_color(g_upd_dt_pill_lbl, lv_color_hex(ch_exp ? 0xC8A0FF : 0x44DD88), 0);
         }
     }
-    lv_label_set_text(g_upd_info, info.c_str());
+    if (g_upd_dt_ver)
+        lv_label_set_text(g_upd_dt_ver, ("v" + (g_upd_release.length() ? ver_new : ver)).c_str());
+    if (g_upd_dt_meta) {
+        String meta;
+        if (g_upd_file_count) {
+            if (lsz) meta = "LauncherOS  ·  " + upd_size_str(lsz);
+            else meta = String(mods) + (mods == 1 ? " module  ·  " : " modules  ·  ") + upd_size_str(total);
+            if (lsz && mods) meta += "  +  " + String(mods) + " module" + (mods == 1 ? "" : "s");
+        } else {
+            meta = "LauncherOS  ·  installed " + ver;
+        }
+        lv_label_set_text(g_upd_dt_meta, meta.c_str());
+    }
+    // What's New bullets.
+    if (g_upd_whats) {
+        String w;
+        if (g_upd_notes.length()) {
+            String n = g_upd_notes;
+            n.trim();
+            int s0 = 0;
+            while (s0 < (int)n.length()) {
+                int e = n.indexOf('\n', s0);
+                if (e < 0) e = (int)n.length();
+                String line = n.substring(s0, e);
+                line.trim();
+                if (line.length()) {
+                    if (line[0] != '-' && line[0] != '*' && (uint8_t)line[0] != 0xE2) w += "•  ";
+                    w += line;
+                    w += "\n";
+                }
+                s0 = e + 1;
+            }
+        }
+        if (!w.length()) {
+            if (g_upd_file_count) {
+                w = "No release notes in this release.\n•  Files: ";
+                for (int i = 0; i < g_upd_file_count; i++) {
+                    if (i) w += ", ";
+                    w += g_upd_files[i].filename;
+                }
+            } else {
+                w = "Tap Check for updates to fetch the " +
+                    String(ch_exp ? "Experimental" : "Stable") + " release.";
+            }
+        }
+        lv_label_set_text(g_upd_whats, w.c_str());
+    }
+    // Details tab.
+    if (g_upd_info) {
+        String info = "Installed: DualCore " + ver + "\nChannel: " + String(ch_exp ? "Experimental" : "Stable");
+        uint32_t last = upd_last_check_get();
+        if (last) {
+            time_t lt = (time_t)last;
+            struct tm t;
+            localtime_r(&lt, &t);
+            char b[48];
+            snprintf(b, sizeof(b), "Last check: %04d-%02d-%02d %02d:%02d",
+                     t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
+            info += "\n";
+            info += b;
+        }
+        info += "\nNight check: ";
+        info += upd_night_on() ? "on" : "off";
+        info += ", 03:00, Stable, every ";
+        info += String(upd_days_get());
+        info += " day(s)\n";
+        info += "Night check uses the charger, dark screen and WiFi.\n";
+        if (g_upd_file_count) {
+            char b[96];
+            snprintf(b, sizeof(b), "\nDownload: %s in %d file(s)\n",
+                     upd_size_str(total).c_str(), g_upd_file_count);
+            info += b;
+            for (int i = 0; i < g_upd_file_count; i++) {
+                UpdFile &f = g_upd_files[i];
+                info += "\n" + f.filename + " (" + upd_size_str(f.size) + ")\n  ";
+                info += f.launcher ? "firmware -> /WATCH/DualBoot/LauncherOS.bin" : f.destination;
+                info += "\n  sha256 " + f.sha256.substring(0, 16) + "...\n";
+            }
+        }
+        lv_label_set_text(g_upd_info, info.c_str());
+    }
+    // Changelog tab.
+    if (g_upd_clog) {
+        String c;
+        if (g_upd_release.length()) {
+            c = g_upd_release + "  ·  " + String(ch_exp ? "Experimental" : "Stable") + " channel\n\n";
+            if (g_upd_notes.length()) c += g_upd_notes;
+            else if (g_upd_file_count) {
+                c += "Files in this release:\n";
+                for (int i = 0; i < g_upd_file_count; i++) {
+                    c += "•  " + g_upd_files[i].filename + " (" + upd_size_str(g_upd_files[i].size) + ")\n";
+                }
+            } else c += "No release notes in this release.";
+        } else {
+            c = "No release loaded yet.\nTap Check for updates on the home page.";
+        }
+        lv_label_set_text(g_upd_clog, c.c_str());
+    }
     lv_timer_handler();
+}
+static void upd_style_tab(int i, bool sel) {
+    lv_obj_t *b = g_upd_dt_tabs[i];
+    if (!b) return;
+    lv_obj_set_style_bg_color(b, lv_color_hex(sel ? theme_accent() : 0x141414), 0);
+    lv_obj_set_style_bg_opa(b, sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_t *l = lv_obj_get_child(b, 0);
+    if (l) lv_obj_set_style_text_color(l, lv_color_hex(sel ? 0x000000 : 0xB0B0B0), 0);
 }
 static void upd_style_channel() {
     for (int i = 0; i < 2; i++) {
-        lv_obj_t *b = g_upd_ch_btn[i];
-        if (!b) continue;
         bool sel = (i == 0) == (g_upd_ch_sel == "stable");
-        lv_obj_set_style_bg_color(b, lv_color_hex(sel ? theme_accent() : 0x222222), 0);
-        lv_obj_set_style_border_color(b, lv_color_hex(sel ? theme_accent() : 0x555555), 0);
-        lv_obj_t *l = lv_obj_get_child(b, 0);
-        if (l) lv_obj_set_style_text_color(l, lv_color_hex(sel ? 0x000000 : 0xDDDDDD), 0);
+        lv_obj_t *b = g_upd_ch_btn[i];
+        if (b) {
+            lv_obj_set_style_bg_color(b, lv_color_hex(sel ? theme_accent() : 0x1C1C1C), 0);
+            lv_obj_set_style_border_color(b, lv_color_hex(sel ? theme_accent() : 0x333333), 0);
+            lv_obj_t *l = lv_obj_get_child(b, 0);
+            if (l) lv_obj_set_style_text_color(l, lv_color_hex(sel ? 0x000000 : 0xB8B8B8), 0);
+        }
+        lv_obj_t *t = g_upd_tile[i];
+        if (t) {
+            lv_obj_set_style_border_color(t, lv_color_hex(sel ? theme_accent() : 0x262626), 0);
+            lv_obj_set_style_border_width(t, sel ? 2 : 1, 0);
+            lv_obj_set_style_bg_color(t, lv_color_hex(sel ? 0x0F1A1E : 0x101010), 0);
+            lv_obj_t *ic = lv_obj_get_child(t, 0);
+            if (ic) lv_obj_set_style_text_color(ic, lv_color_hex(sel ? theme_accent() : 0xC8A0FF), 0);
+        }
+    }
+    lv_timer_handler();
+}
+static void upd_clear_refs() {
+    g_upd_state_lbl = g_upd_status = g_upd_info = g_upd_bar = g_upd_pct = nullptr;
+    g_upd_pkg = g_upd_bytes = g_upd_speed = g_upd_install = g_upd_check = g_upd_scroll = nullptr;
+    g_upd_inst_val = g_upd_latest_val = g_upd_last_lbl = nullptr;
+    g_upd_ch_btn[0] = g_upd_ch_btn[1] = nullptr;
+    g_upd_page[0] = g_upd_page[1] = g_upd_page[2] = g_upd_page[3] = nullptr;
+    g_upd_sub_s = nullptr;
+    g_upd_tile[0] = g_upd_tile[1] = g_upd_tile[2] = nullptr;
+    g_upd_tile_sub[0] = g_upd_tile_sub[1] = g_upd_tile_sub[2] = nullptr;
+    g_upd_dt_title = g_upd_dt_name = g_upd_dt_pill = g_upd_dt_pill_lbl = g_upd_dt_meta = nullptr;
+    g_upd_dt_ver = g_upd_whats = g_upd_clog = nullptr;
+    g_upd_dt_tabs[0] = g_upd_dt_tabs[1] = g_upd_dt_tabs[2] = nullptr;
+    g_upd_dt_body[0] = g_upd_dt_body[1] = g_upd_dt_body[2] = nullptr;
+    g_upd_logs_list = g_upd_sw_night = g_upd_dd_days = nullptr;
+}
+static void upd_logs_load() {
+    if (!g_upd_logs_list) return;
+    String out;
+    if (!g_sd_ok) {
+        out = "SD card is not ready.";
+    } else {
+        File f = SD_MMC.open(UPD_HISTORY_FILE, FILE_READ);
+        String js;
+        if (f) {
+            if (f.size() < 60000) js = f.readString();
+            f.close();
+        }
+        int pos = 0, n = 0;
+        const int len = (int)js.length();
+        while (n < 8 && pos < len) {
+            int s = js.indexOf('{', pos);
+            if (s < 0) break;
+            int depth = 0, j = s;
+            bool instr = false, esc = false;
+            for (; j < len; j++) {
+                char c = js[j];
+                if (instr) {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') instr = false;
+                    continue;
+                }
+                if (c == '"') { instr = true; continue; }
+                if (c == '{') depth++;
+                else if (c == '}') { depth--; if (depth == 0) { j++; break; } }
+            }
+            if (depth != 0) break;
+            String o = js.substring(s, j);
+            pos = j;
+            String tm = upd_field_str(o, "time");
+            String ch = upd_field_str(o, "channel");
+            String rel = upd_field_str(o, "release");
+            String res = upd_field_str(o, "result");
+            String msg = upd_field_str(o, "message");
+            if (!rel.length()) rel = "DualCore";
+            String line = tm;
+            if (ch.length()) line += "  [" + ch + "]";
+            line += "\n" + rel + ": " + res + "\n" + msg;
+            if (out.length()) out += "\n\n";
+            out += line;
+            n++;
+        }
+        if (!out.length()) out = "No update history yet.\nTap Check for updates on the home page.";
+    }
+    lv_label_set_text(g_upd_logs_list, out.c_str());
+}
+static void upd_show_tab(int t) {
+    if (t < 0 || t > 2) t = 0;
+    g_upd_tab_cur = t;
+    for (int i = 0; i < 3; i++) {
+        if (g_upd_dt_body[i]) {
+            if (i == t) lv_obj_clear_flag(g_upd_dt_body[i], LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(g_upd_dt_body[i], LV_OBJ_FLAG_HIDDEN);
+        }
+        upd_style_tab(i, i == t);
+    }
+    lv_timer_handler();
+}
+static void upd_show_page(int p) {
+    if (p < 0 || p > 3) return;
+    g_upd_page_cur = p;
+    for (int i = 0; i < 4; i++) {
+        if (!g_upd_page[i]) continue;
+        if (i == p) lv_obj_clear_flag(g_upd_page[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_upd_page[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (p == 1) {
+        upd_show_tab(g_upd_tab_cur);
+        upd_show_info();
+    } else if (p == 2) {
+        if (g_upd_sw_night) {
+            if (upd_night_on()) lv_obj_add_state(g_upd_sw_night, LV_STATE_CHECKED);
+            else lv_obj_clear_state(g_upd_sw_night, LV_STATE_CHECKED);
+        }
+        if (g_upd_dd_days) lv_dropdown_set_selected(g_upd_dd_days, (uint16_t)upd_days_index());
+        upd_style_channel();
+    } else if (p == 3) {
+        upd_logs_load();
     }
     lv_timer_handler();
 }
@@ -16532,11 +17379,8 @@ static void upd_close_cb(lv_event_t *) {
     if (g_upd_busy) return;
     if (g_upd_modal) {
         lv_obj_del(g_upd_modal);
-        g_upd_modal = nullptr; g_upd_state_lbl = nullptr; g_upd_status = nullptr;
-        g_upd_info = nullptr; g_upd_bar = nullptr; g_upd_pct = nullptr;
-        g_upd_pkg = nullptr; g_upd_bytes = nullptr; g_upd_speed = nullptr;
-        g_upd_install = nullptr;
-        g_upd_ch_btn[0] = nullptr; g_upd_ch_btn[1] = nullptr;
+        g_upd_modal = nullptr;
+        upd_clear_refs();
     }
     screen_hold_release();
     if (g_upd_joined_wifi) {
@@ -16550,167 +17394,488 @@ static void upd_install_cb(lv_event_t *) {
     if (g_upd_busy || !g_upd_available || g_upd_locked) return;
     g_upd_want_install = true;
 }
+static void upd_check_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (g_upd_busy || g_upd_locked) return;
+    // WiFi starts only here (via upd_service -> upd_do_check -> upd_wifi_ensure).
+    g_upd_want_check = true;
+}
 static void upd_ch_cb(lv_event_t *e) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
     if (g_upd_busy || g_upd_locked) return;
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
     const char *ch = idx ? "experimental" : "stable";
     if (g_upd_ch_sel == ch) return;
+    // Channel choice only.  No WiFi and no check until Check for updates.
     g_upd_ch_sel = ch;
+    g_upd_release = ""; g_upd_notes = ""; g_upd_file_count = 0; g_upd_available = false;
     upd_style_channel();
-    g_upd_want_check = true;                 // loop() runs the check outside LVGL events
+    upd_set_state(US_IDLE, String("Channel set to ") + (idx ? "Experimental" : "Stable") +
+                           ". Tap Check for updates.");
+    upd_show_info();
 }
-static lv_obj_t *upd_mk_btn(lv_obj_t *parent, const char *txt, int x_ofs,
-                            lv_event_cb_t cb, void *ud) {
+static void upd_hero_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (g_upd_busy) return;
+    if (g_upd_file_count) upd_show_page(1);
+    else g_upd_want_check = true;
+}
+static void upd_go_home_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    upd_show_page(0);
+}
+static void upd_go_set_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    upd_show_page(2);
+}
+static void upd_go_logs_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    upd_show_page(3);
+}
+static void upd_tab_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    upd_show_tab((int)(intptr_t)lv_event_get_user_data(e));
+}
+static lv_obj_t *upd_mk_btn(lv_obj_t *parent, const char *txt, lv_event_cb_t cb, void *ud) {
     lv_obj_t *b = lv_btn_create(parent);
-    lv_obj_set_size(b, (LCD_WIDTH - 50) / 2, 36);
-    lv_obj_align(b, x_ofs < 0 ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, x_ofs, 38);
-    lv_obj_set_style_radius(b, 14, 0);
+    lv_obj_set_style_radius(b, 19, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x222222), 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x555555), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x1C1C1C), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x333333), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(b, 0, 0);
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, txt);
-    lv_obj_set_style_text_color(l, lv_color_hex(0xDDDDDD), 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(0xB8B8B8), 0);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
     lv_obj_center(l);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
     return b;
 }
-static void upd_open_and_check() {
+
+static void upd_build_home(lv_obj_t *card) {
+    lv_obj_t *p = upd_mk_page(card);
+    g_upd_page[0] = p;
+
+    // Header: icon + name + dark night strip with a moon.
+    lv_obj_t *hbox = upd_mk_box(p, 16, 12, 42, 42, 0x12181E, theme_accent(), 13);
+    lv_obj_t *hl = lv_label_create(hbox);
+    lv_label_set_text(hl, LV_SYMBOL_DOWNLOAD);
+    lv_obj_set_style_text_color(hl, lv_color_hex(theme_accent()), 0);
+    lv_obj_set_style_text_font(hl, &lv_font_montserrat_18, 0);
+    lv_obj_center(hl);
+    upd_mk_label(p, "DualCore", &lv_font_montserrat_18, 0xFFFFFF, 68, 12);
+    upd_mk_label(p, "Update Centre", &lv_font_montserrat_12, 0x8A8A8A, 68, 35);
+    lv_obj_t *strip = upd_mk_box(p, 206, 10, 164, 62, 0x0A1626, 0x1C2E4E, 16);
+    lv_obj_set_style_bg_grad_color(strip, lv_color_hex(0x1B3258), 0);
+    lv_obj_set_style_bg_grad_dir(strip, LV_GRAD_DIR_VER, 0);
+    lv_obj_t *moon = lv_obj_create(strip);
+    lv_obj_remove_style_all(moon);
+    lv_obj_set_size(moon, 20, 20);
+    lv_obj_align(moon, LV_ALIGN_TOP_RIGHT, -14, 8);
+    lv_obj_set_style_radius(moon, 10, 0);
+    lv_obj_set_style_bg_color(moon, lv_color_hex(0xDCE8FF), 0);
+    lv_obj_set_style_bg_opa(moon, LV_OPA_COVER, 0);
+    lv_obj_t *mtn = lv_label_create(strip);
+    lv_label_set_text(mtn, "▲▲▲");
+    lv_obj_set_style_text_color(mtn, lv_color_hex(0x22385E), 0);
+    lv_obj_set_style_text_font(mtn, &lv_font_montserrat_14, 0);
+    lv_obj_align(mtn, LV_ALIGN_BOTTOM_LEFT, 8, -4);
+
+    // Hero card: main state + subtitle + chevron.  Tap opens the OS detail.
+    lv_obj_t *hero = upd_mk_box(p, 16, 80, 354, 82, 0x0E1518, theme_accent(), 20);
+    lv_obj_add_flag(hero, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_border_width(hero, 2, 0);
+    lv_obj_set_style_bg_grad_color(hero, lv_color_hex(0x0A0E12), 0);
+    lv_obj_set_style_bg_grad_dir(hero, LV_GRAD_DIR_HOR, 0);
+    lv_obj_set_style_bg_color(hero, lv_color_hex(0x14262A), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(hero, upd_hero_cb, LV_EVENT_CLICKED, NULL);
+    upd_mk_label(hero, LV_SYMBOL_REFRESH, &lv_font_montserrat_22, theme_accent(), 16, 26);
+    g_upd_state_lbl = upd_mk_label(hero, "Update Centre", &lv_font_montserrat_18, 0xFFFFFF, 66, 15);
+    g_upd_sub_s = upd_mk_label(hero, "", &lv_font_montserrat_12, 0xB0C4CC, 66, 45);
+    lv_obj_set_width(g_upd_sub_s, 238);
+    lv_label_set_long_mode(g_upd_sub_s, LV_LABEL_LONG_DOT);
+    upd_mk_label(hero, LV_SYMBOL_RIGHT, &lv_font_montserrat_16, 0x9AA0A6, 330, 32);
+
+    // Three tiles: Stable, Experimental, Full Library.
+    const char *t_ic[3] = { LV_SYMBOL_DOWNLOAD, LV_SYMBOL_SHUFFLE, LV_SYMBOL_LIST };
+    const char *t_nm[3] = { "Stable", "Experimental", "Full Library" };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *t = upd_mk_box(p, 16 + i * 121, 170, 112, 74, 0x101010, 0x262626, 16);
+        g_upd_tile[i] = t;
+        lv_obj_t *ic = lv_label_create(t);
+        lv_label_set_text(ic, t_ic[i]);
+        lv_obj_set_style_text_font(ic, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(ic, lv_color_hex(i == 1 ? 0xC8A0FF : theme_accent()), 0);
+        lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 7);
+        lv_obj_t *nm = lv_label_create(t);
+        lv_label_set_text(nm, t_nm[i]);
+        lv_obj_set_style_text_font(nm, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(nm, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_align(nm, LV_ALIGN_TOP_MID, 0, 30);
+        g_upd_tile_sub[i] = lv_label_create(t);
+        lv_label_set_text(g_upd_tile_sub[i], "");
+        lv_obj_set_style_text_font(g_upd_tile_sub[i], &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(g_upd_tile_sub[i], lv_color_hex(0x8A8A8A), 0);
+        lv_obj_align(g_upd_tile_sub[i], LV_ALIGN_TOP_MID, 0, 49);
+        if (i < 2) {
+            lv_obj_add_flag(t, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_bg_color(t, lv_color_hex(0x1A1A1A), LV_STATE_PRESSED);
+            lv_obj_add_event_cb(t, upd_ch_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        }
+    }
+
+    // Last check bar.
+    lv_obj_t *bar = upd_mk_box(p, 16, 252, 354, 38, 0x101010, 0x222222, 14);
+    upd_mk_label(bar, "i", &lv_font_montserrat_14, theme_accent(), 14, 10);
+    g_upd_last_lbl = upd_mk_label(bar, "Last Check: never", &lv_font_montserrat_12, 0xC8C8C8, 32, 11);
+    lv_obj_set_width(g_upd_last_lbl, 288);
+    lv_label_set_long_mode(g_upd_last_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_t *tick = upd_mk_label(bar, LV_SYMBOL_OK, &lv_font_montserrat_14, 0x44DD88, 0, 0);
+    lv_obj_align(tick, LV_ALIGN_RIGHT_MID, -14, 0);
+
+    // Rows.
+    upd_mk_row(p, 300, LV_SYMBOL_SETTINGS, "Update Settings", "Schedule, Wi-Fi, channels", upd_go_set_cb);
+    upd_mk_row(p, 353, LV_SYMBOL_FILE, "Update Logs", "View install history", upd_go_logs_cb);
+
+    // Bottom row: Back + Check for updates (the only WiFi trigger).
+    lv_obj_t *back = lv_btn_create(p);
+    lv_obj_set_size(back, 104, 46);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 16, 414);
+    lv_obj_set_style_radius(back, 23, 0);
+    lv_obj_set_style_bg_color(back, lv_color_hex(0x1C1C1C), 0);
+    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(back, lv_color_hex(0x3A3A3A), 0);
+    lv_obj_set_style_border_width(back, 1, 0);
+    lv_obj_set_style_shadow_width(back, 0, 0);
+    lv_obj_set_style_pad_all(back, 0, 0);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, "Back");
+    lv_obj_set_style_text_color(bl, lv_color_hex(0xD0D0D0), 0);
+    lv_obj_set_style_text_font(bl, &lv_font_montserrat_14, 0);
+    lv_obj_center(bl);
+    lv_obj_add_event_cb(back, upd_close_cb, LV_EVENT_CLICKED, NULL);
+
+    g_upd_check = lv_btn_create(p);
+    lv_obj_set_size(g_upd_check, 242, 46);
+    lv_obj_align(g_upd_check, LV_ALIGN_TOP_RIGHT, -16, 414);
+    lv_obj_set_style_radius(g_upd_check, 23, 0);
+    lv_obj_set_style_bg_color(g_upd_check, lv_color_hex(theme_accent()), 0);
+    lv_obj_set_style_bg_color(g_upd_check, lv_color_hex(0x27382F), LV_STATE_DISABLED);
+    lv_obj_set_style_bg_opa(g_upd_check, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_upd_check, 0, 0);
+    lv_obj_set_style_shadow_width(g_upd_check, 0, 0);
+    lv_obj_set_style_pad_all(g_upd_check, 0, 0);
+    lv_obj_t *cl = lv_label_create(g_upd_check);
+    lv_label_set_text(cl, "Check for updates");
+    lv_obj_set_style_text_color(cl, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_text_font(cl, &lv_font_montserrat_16, 0);
+    lv_obj_center(cl);
+    lv_obj_add_event_cb(g_upd_check, upd_check_cb, LV_EVENT_CLICKED, NULL);
+}
+
+static void upd_build_detail(lv_obj_t *card) {
+    lv_obj_t *p = upd_mk_page(card);
+    g_upd_page[1] = p;
+
+    upd_mk_back(p, upd_go_home_cb);
+    g_upd_dt_title = lv_label_create(p);
+    lv_label_set_text(g_upd_dt_title, "DualCore");
+    lv_obj_set_style_text_color(g_upd_dt_title, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(g_upd_dt_title, &lv_font_montserrat_20, 0);
+    lv_obj_align(g_upd_dt_title, LV_ALIGN_TOP_MID, 0, 16);
+
+    // OS card with the purple mountain strip.
+    lv_obj_t *osc = upd_mk_box(p, 16, 62, 354, 92, 0x15131E, 0x2E2547, 18);
+    lv_obj_t *gr = lv_obj_create(osc);
+    lv_obj_remove_style_all(gr);
+    lv_obj_set_size(gr, 150, 92);
+    lv_obj_align(gr, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(gr, lv_color_hex(0x241A40), 0);
+    lv_obj_set_style_bg_grad_color(gr, lv_color_hex(0x40297A), 0);
+    lv_obj_set_style_bg_grad_dir(gr, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(gr, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(gr, 18, 0);
+    lv_obj_clear_flag(gr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(gr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *ib = upd_mk_box(osc, 12, 17, 58, 58, 0x1A1428, 0x8A5CFF, 14);
+    lv_obj_t *il = lv_label_create(ib);
+    lv_label_set_text(il, LV_SYMBOL_DOWNLOAD);
+    lv_obj_set_style_text_color(il, lv_color_hex(0xC8A0FF), 0);
+    lv_obj_set_style_text_font(il, &lv_font_montserrat_22, 0);
+    lv_obj_center(il);
+    g_upd_dt_name = upd_mk_label(osc, "DualCore", &lv_font_montserrat_18, 0xFFFFFF, 84, 13);
+    g_upd_dt_pill = upd_mk_box(osc, 84, 40, 92, 22, 0x143A24, 0, 11);
+    g_upd_dt_pill_lbl = lv_label_create(g_upd_dt_pill);
+    lv_label_set_text(g_upd_dt_pill_lbl, "Stable");
+    lv_obj_set_style_text_font(g_upd_dt_pill_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(g_upd_dt_pill_lbl, lv_color_hex(0x44DD88), 0);
+    lv_obj_center(g_upd_dt_pill_lbl);
+    g_upd_dt_meta = upd_mk_label(osc, "", &lv_font_montserrat_12, 0xC8CED6, 78, 68);
+    lv_obj_set_width(g_upd_dt_meta, 190);
+    lv_label_set_long_mode(g_upd_dt_meta, LV_LABEL_LONG_DOT);
+
+    // 3-tab segmented control: Update / Details / Changelog.
+    lv_obj_t *seg = upd_mk_box(p, 16, 162, 354, 34, 0x121212, 0x242424, 17);
+    const char *tn[3] = { "Update", "Details", "Changelog" };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *b = lv_btn_create(seg);
+        lv_obj_set_size(b, 112, 28);
+        lv_obj_align(b, LV_ALIGN_TOP_LEFT, 3 + i * 119, 3);
+        lv_obj_set_style_radius(b, 14, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_set_style_border_width(b, 0, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+        lv_obj_t *l = lv_label_create(b);
+        lv_label_set_text(l, tn[i]);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(l, lv_color_hex(0xB0B0B0), 0);
+        lv_obj_center(l);
+        lv_obj_add_event_cb(b, upd_tab_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        g_upd_dt_tabs[i] = b;
+    }
+
+    // Body 0: Update tab - What's New card + progress card.
+    lv_obj_t *b0 = upd_mk_page(p);
+    g_upd_dt_body[0] = b0;
+    lv_obj_t *wn = upd_mk_box(b0, 16, 204, 354, 86, 0x101010, 0x262626, 18);
+    upd_mk_label(wn, LV_SYMBOL_PLUS, &lv_font_montserrat_14, theme_accent(), 12, 8);
+    upd_mk_label(wn, "What's New", &lv_font_montserrat_14, 0xFFFFFF, 32, 8);
+    g_upd_dt_ver = upd_mk_label(wn, "", &lv_font_montserrat_12, 0x8A8A8A, 0, 10);
+    lv_obj_align(g_upd_dt_ver, LV_ALIGN_TOP_RIGHT, -12, 10);
+    lv_obj_t *wsc = upd_mk_scroll(wn, 8, 30, 338, 50, 10);
+    g_upd_whats = lv_label_create(wsc);
+    lv_label_set_text(g_upd_whats, "");
+    lv_label_set_long_mode(g_upd_whats, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_upd_whats, 322);
+    lv_obj_set_style_text_color(g_upd_whats, lv_color_hex(0xD0D0D0), 0);
+    lv_obj_set_style_text_font(g_upd_whats, &lv_font_montserrat_12, 0);
+
+    lv_obj_t *pc = upd_mk_box(b0, 16, 296, 354, 72, 0x0F171A, 0x1E4A55, 18);
+    lv_obj_t *pib = upd_mk_box(pc, 10, 18, 36, 36, 0x0E2A30, theme_accent(), 18);
+    lv_obj_t *pil = lv_label_create(pib);
+    lv_label_set_text(pil, LV_SYMBOL_DOWNLOAD);
+    lv_obj_set_style_text_color(pil, lv_color_hex(theme_accent()), 0);
+    lv_obj_set_style_text_font(pil, &lv_font_montserrat_14, 0);
+    lv_obj_center(pil);
+    g_upd_status = upd_mk_label(pc, "", &lv_font_montserrat_14, 0xFFFFFF, 56, 10);
+    lv_obj_set_width(g_upd_status, 190);
+    lv_label_set_long_mode(g_upd_status, LV_LABEL_LONG_DOT);
+    g_upd_pct = upd_mk_label(pc, "0%", &lv_font_montserrat_18, 0xFFFFFF, 0, 8);
+    lv_obj_align(g_upd_pct, LV_ALIGN_TOP_RIGHT, -14, 8);
+    g_upd_bar = lv_bar_create(pc);
+    lv_obj_set_size(g_upd_bar, 218, 6);
+    lv_obj_align(g_upd_bar, LV_ALIGN_TOP_LEFT, 56, 34);
+    lv_bar_set_range(g_upd_bar, 0, 100);
+    lv_bar_set_value(g_upd_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(0x23343A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(g_upd_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(g_upd_bar, 3, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(theme_accent()), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(g_upd_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(g_upd_bar, 3, LV_PART_INDICATOR);
+    g_upd_bytes = upd_mk_label(pc, "", &lv_font_montserrat_12, 0x9AA4AA, 56, 47);
+    lv_obj_set_width(g_upd_bytes, 130);
+    lv_label_set_long_mode(g_upd_bytes, LV_LABEL_LONG_DOT);
+    g_upd_speed = upd_mk_label(pc, "", &lv_font_montserrat_12, 0x9AA4AA, 0, 47);
+    lv_obj_align(g_upd_speed, LV_ALIGN_TOP_RIGHT, -12, 47);
+    g_upd_pkg = nullptr;
+
+    // Body 1: Details tab.
+    lv_obj_t *b1 = upd_mk_page(p);
+    g_upd_dt_body[1] = b1;
+    g_upd_scroll = upd_mk_scroll(b1, 16, 204, 354, 190, 18);
+    lv_obj_set_style_bg_color(g_upd_scroll, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(g_upd_scroll, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(g_upd_scroll, lv_color_hex(0x262626), 0);
+    lv_obj_set_style_border_width(g_upd_scroll, 1, 0);
+    lv_obj_set_style_pad_all(g_upd_scroll, 12, 0);
+    g_upd_info = lv_label_create(g_upd_scroll);
+    lv_label_set_text(g_upd_info, "");
+    lv_label_set_long_mode(g_upd_info, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_upd_info, 318);
+    lv_obj_set_style_text_color(g_upd_info, lv_color_hex(0xC0C0C0), 0);
+    lv_obj_set_style_text_font(g_upd_info, &lv_font_montserrat_12, 0);
+
+    // Body 2: Changelog tab.
+    lv_obj_t *b2 = upd_mk_page(p);
+    g_upd_dt_body[2] = b2;
+    lv_obj_t *csc = upd_mk_scroll(b2, 16, 204, 354, 190, 18);
+    lv_obj_set_style_bg_color(csc, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(csc, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(csc, lv_color_hex(0x262626), 0);
+    lv_obj_set_style_border_width(csc, 1, 0);
+    lv_obj_set_style_pad_all(csc, 12, 0);
+    g_upd_clog = lv_label_create(csc);
+    lv_label_set_text(g_upd_clog, "");
+    lv_label_set_long_mode(g_upd_clog, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_upd_clog, 318);
+    lv_obj_set_style_text_color(g_upd_clog, lv_color_hex(0xC0C0C0), 0);
+    lv_obj_set_style_text_font(g_upd_clog, &lv_font_montserrat_12, 0);
+
+    // Bottom row: Cancel + Install Update (shown only when an update is ready).
+    lv_obj_t *cancel = lv_btn_create(p);
+    lv_obj_set_size(cancel, 110, 46);
+    lv_obj_align(cancel, LV_ALIGN_TOP_LEFT, 16, 414);
+    lv_obj_set_style_radius(cancel, 23, 0);
+    lv_obj_set_style_bg_color(cancel, lv_color_hex(0x1C1C1C), 0);
+    lv_obj_set_style_bg_opa(cancel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(cancel, lv_color_hex(0x3A3A3A), 0);
+    lv_obj_set_style_border_width(cancel, 1, 0);
+    lv_obj_set_style_shadow_width(cancel, 0, 0);
+    lv_obj_set_style_pad_all(cancel, 0, 0);
+    lv_obj_t *cal = lv_label_create(cancel);
+    lv_label_set_text(cal, "Cancel");
+    lv_obj_set_style_text_color(cal, lv_color_hex(0xD0D0D0), 0);
+    lv_obj_set_style_text_font(cal, &lv_font_montserrat_14, 0);
+    lv_obj_center(cal);
+    lv_obj_add_event_cb(cancel, upd_go_home_cb, LV_EVENT_CLICKED, NULL);
+
+    g_upd_install = lv_btn_create(p);
+    lv_obj_set_size(g_upd_install, 228, 46);
+    lv_obj_align(g_upd_install, LV_ALIGN_TOP_RIGHT, -16, 414);
+    lv_obj_set_style_radius(g_upd_install, 23, 0);
+    lv_obj_set_style_bg_color(g_upd_install, lv_color_hex(theme_accent()), 0);
+    lv_obj_set_style_bg_opa(g_upd_install, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_upd_install, 0, 0);
+    lv_obj_set_style_shadow_width(g_upd_install, 0, 0);
+    lv_obj_set_style_pad_all(g_upd_install, 0, 0);
+    lv_obj_t *ul = lv_label_create(g_upd_install);
+    lv_label_set_text(ul, "Install Update");
+    lv_obj_set_style_text_color(ul, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_text_font(ul, &lv_font_montserrat_16, 0);
+    lv_obj_center(ul);
+    lv_obj_add_event_cb(g_upd_install, upd_install_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(g_upd_install, LV_OBJ_FLAG_HIDDEN);
+
+    upd_show_tab(0);
+}
+
+static void upd_build_settings(lv_obj_t *card) {
+    lv_obj_t *p = upd_mk_page(card);
+    g_upd_page[2] = p;
+    upd_mk_back(p, upd_go_home_cb);
+    lv_obj_t *ttl = lv_label_create(p);
+    lv_label_set_text(ttl, "Update Settings");
+    lv_obj_set_style_text_color(ttl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(ttl, &lv_font_montserrat_20, 0);
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 16);
+
+    upd_mk_label(p, "Channel", &lv_font_montserrat_12, 0x8A8A8A, 20, 68);
+    g_upd_ch_btn[0] = upd_mk_btn(p, "Stable", upd_ch_cb, (void *)0);
+    lv_obj_set_size(g_upd_ch_btn[0], 172, 38);
+    lv_obj_align(g_upd_ch_btn[0], LV_ALIGN_TOP_LEFT, 16, 88);
+    g_upd_ch_btn[1] = upd_mk_btn(p, "Experimental", upd_ch_cb, (void *)1);
+    lv_obj_set_size(g_upd_ch_btn[1], 174, 38);
+    lv_obj_align(g_upd_ch_btn[1], LV_ALIGN_TOP_RIGHT, -16, 88);
+
+    lv_obj_t *nr = upd_mk_box(p, 16, 140, 354, 56, 0x111111, 0x242424, 16);
+    upd_mk_label(nr, "Night updates", &lv_font_montserrat_14, 0xFFFFFF, 14, 8);
+    upd_mk_label(nr, "03:00 on charger, screen dark", &lv_font_montserrat_12, 0x8A8A8A, 14, 29);
+    g_upd_sw_night = lv_switch_create(nr);
+    lv_obj_set_size(g_upd_sw_night, 48, 26);
+    lv_obj_align(g_upd_sw_night, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_set_style_bg_color(g_upd_sw_night, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(g_upd_sw_night, lv_color_hex(theme_accent()),
+                              (lv_style_selector_t)(LV_PART_INDICATOR | LV_STATE_CHECKED));
+    if (upd_night_on()) lv_obj_add_state(g_upd_sw_night, LV_STATE_CHECKED);
+    lv_obj_add_event_cb(g_upd_sw_night, cards_on_night_upd_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *dr = upd_mk_box(p, 16, 204, 354, 56, 0x111111, 0x242424, 16);
+    upd_mk_label(dr, "Update check days", &lv_font_montserrat_14, 0xFFFFFF, 14, 8);
+    upd_mk_label(dr, "minimum gap between night checks", &lv_font_montserrat_12, 0x8A8A8A, 14, 29);
+    g_upd_dd_days = lv_dropdown_create(dr);
+    lv_dropdown_set_options(g_upd_dd_days, "1 day\n7 days\n14 days\n20 days\n30 days\n60 days");
+    lv_dropdown_set_selected(g_upd_dd_days, (uint16_t)upd_days_index());
+    lv_obj_set_size(g_upd_dd_days, 96, 34);
+    lv_obj_align(g_upd_dd_days, LV_ALIGN_RIGHT_MID, -10, 0);
+    lv_obj_set_style_bg_color(g_upd_dd_days, lv_color_hex(0x1A1A1A), 0);
+    lv_obj_set_style_border_color(g_upd_dd_days, lv_color_hex(0x3A3A3A), 0);
+    lv_obj_set_style_text_color(g_upd_dd_days, lv_color_hex(0xE0E0E0), 0);
+    lv_obj_set_style_text_font(g_upd_dd_days, &lv_font_montserrat_12, 0);
+    lv_obj_add_event_cb(g_upd_dd_days, cards_on_upd_days_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *note = upd_mk_label(p,
+        "Wi-Fi starts only when you tap Check for updates.\n\n"
+        "The night check uses Wi-Fi at 03:00 on the charger with the screen dark, "
+        "Stable channel only, at most once in the chosen number of days.",
+        &lv_font_montserrat_12, 0x9A9A9A, 20, 274);
+    lv_obj_set_width(note, 346);
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+    upd_style_channel();
+}
+
+static void upd_build_logs(lv_obj_t *card) {
+    lv_obj_t *p = upd_mk_page(card);
+    g_upd_page[3] = p;
+    upd_mk_back(p, upd_go_home_cb);
+    lv_obj_t *ttl = lv_label_create(p);
+    lv_label_set_text(ttl, "Update Logs");
+    lv_obj_set_style_text_color(ttl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(ttl, &lv_font_montserrat_20, 0);
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 16);
+    lv_obj_t *sc = upd_mk_scroll(p, 16, 64, 354, 342, 18);
+    lv_obj_set_style_bg_color(sc, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(sc, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(sc, lv_color_hex(0x262626), 0);
+    lv_obj_set_style_border_width(sc, 1, 0);
+    lv_obj_set_style_pad_all(sc, 12, 0);
+    g_upd_logs_list = lv_label_create(sc);
+    lv_label_set_text(g_upd_logs_list, "");
+    lv_label_set_long_mode(g_upd_logs_list, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_upd_logs_list, 318);
+    lv_obj_set_style_text_color(g_upd_logs_list, lv_color_hex(0xC0C0C0), 0);
+    lv_obj_set_style_text_font(g_upd_logs_list, &lv_font_montserrat_12, 0);
+}
+
+static void upd_open() {
     if (g_upd_modal) return;
     g_upd_release = ""; g_upd_notes = ""; g_upd_file_count = 0; g_upd_available = false;
     g_upd_locked = false;
     g_upd_ch_sel = UPD_CH_DEFAULT;
+    g_upd_page_cur = 0;
+    g_upd_tab_cur = 0;
 
     lv_obj_t *ov = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(ov);
     lv_obj_set_size(ov, LCD_WIDTH, LCD_HEIGHT);
     lv_obj_align(ov, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_set_style_bg_color(ov, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(ov, 200, 0);
+    lv_obj_set_style_bg_opa(ov, 215, 0);
     lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(ov, LV_OBJ_FLAG_CLICKABLE);
     g_upd_modal = ov;
 
+    // Card: 386 x 472 on the 410 x 502 panel.
     lv_obj_t *card = lv_obj_create(ov);
-    lv_obj_set_size(card, LCD_WIDTH - 40, LCD_HEIGHT - 72);
+    lv_obj_set_size(card, 386, 472);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x111111), 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x0A0A0A), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(card, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_border_opa(card, 90, 0);
     lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_radius(card, 22, 0);
+    lv_obj_set_style_radius(card, 26, 0);
+    lv_obj_set_style_shadow_width(card, 0, 0);
     lv_obj_set_style_pad_all(card, 0, 0);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *ttl = lv_label_create(card);
-    lv_label_set_text(ttl, "SOFTWARE UPDATE");
-    lv_obj_set_style_text_color(ttl, lv_color_hex(theme_primary()), 0);
-    lv_obj_set_style_text_font(ttl, &lv_font_montserrat_16, 0);
-    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 10);
+    upd_build_detail(card);
+    upd_build_settings(card);
+    upd_build_logs(card);
+    upd_build_home(card);
 
-    g_upd_ch_btn[0] = upd_mk_btn(card, "Stable", 20, upd_ch_cb, (void *)0);
-    g_upd_ch_btn[1] = upd_mk_btn(card, "Experimental", -20, upd_ch_cb, (void *)1);
     upd_style_channel();
-
-    g_upd_state_lbl = lv_label_create(card);
-    lv_label_set_text(g_upd_state_lbl, upd_state_name(US_IDLE));
-    lv_obj_set_style_text_color(g_upd_state_lbl, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(g_upd_state_lbl, &lv_font_montserrat_16, 0);
-    lv_obj_align(g_upd_state_lbl, LV_ALIGN_TOP_LEFT, 20, 84);
-
-    g_upd_status = lv_label_create(card);
-    lv_label_set_text(g_upd_status, "Starting...");
-    lv_label_set_long_mode(g_upd_status, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(g_upd_status, LCD_WIDTH - 80);
-    lv_obj_set_style_text_color(g_upd_status, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(g_upd_status, &lv_font_montserrat_12, 0);
-    lv_obj_align(g_upd_status, LV_ALIGN_TOP_LEFT, 20, 108);
-
-    g_upd_pkg = lv_label_create(card);
-    lv_label_set_text(g_upd_pkg, "");
-    lv_obj_set_style_text_color(g_upd_pkg, lv_color_hex(0xBBBBBB), 0);
-    lv_obj_set_style_text_font(g_upd_pkg, &lv_font_montserrat_12, 0);
-    lv_obj_align(g_upd_pkg, LV_ALIGN_TOP_LEFT, 20, 148);
-
-    g_upd_bar = lv_bar_create(card);
-    lv_obj_set_size(g_upd_bar, LCD_WIDTH - 110, 6);
-    lv_obj_align(g_upd_bar, LV_ALIGN_TOP_LEFT, 20, 170);
-    lv_bar_set_range(g_upd_bar, 0, 100);
-    lv_bar_set_value(g_upd_bar, 0, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(0x333333), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(theme_accent()), LV_PART_INDICATOR);
-    g_upd_pct = lv_label_create(card);
-    lv_label_set_text(g_upd_pct, "0%");
-    lv_obj_set_style_text_color(g_upd_pct, lv_color_hex(0xBBBBBB), 0);
-    lv_obj_set_style_text_font(g_upd_pct, &lv_font_montserrat_12, 0);
-    lv_obj_align(g_upd_pct, LV_ALIGN_TOP_RIGHT, -20, 164);
-
-    g_upd_bytes = lv_label_create(card);
-    lv_label_set_text(g_upd_bytes, "");
-    lv_obj_set_style_text_color(g_upd_bytes, lv_color_hex(0x999999), 0);
-    lv_obj_set_style_text_font(g_upd_bytes, &lv_font_montserrat_12, 0);
-    lv_obj_align(g_upd_bytes, LV_ALIGN_TOP_LEFT, 20, 182);
-
-    g_upd_speed = lv_label_create(card);
-    lv_label_set_text(g_upd_speed, "");
-    lv_obj_set_style_text_color(g_upd_speed, lv_color_hex(0x999999), 0);
-    lv_obj_set_style_text_font(g_upd_speed, &lv_font_montserrat_12, 0);
-    lv_obj_align(g_upd_speed, LV_ALIGN_TOP_RIGHT, -20, 182);
-
-    lv_obj_t *sc = lv_obj_create(card);
-    lv_obj_set_size(sc, LCD_WIDTH - 80, LCD_HEIGHT - 72 - 200 - 74);
-    lv_obj_align(sc, LV_ALIGN_TOP_LEFT, 20, 200);
-    lv_obj_set_style_bg_opa(sc, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(sc, 0, 0);
-    lv_obj_set_style_pad_all(sc, 0, 0);
-    lv_obj_set_scroll_dir(sc, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(sc, LV_SCROLLBAR_MODE_AUTO);
-    g_upd_info = lv_label_create(sc);
-    lv_label_set_text(g_upd_info, "");
-    lv_label_set_long_mode(g_upd_info, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(g_upd_info, LCD_WIDTH - 86);
-    lv_obj_set_style_text_color(g_upd_info, lv_color_hex(0xCCCCCC), 0);
-    lv_obj_set_style_text_font(g_upd_info, &lv_font_montserrat_12, 0);
-
-    lv_obj_t *back = lv_btn_create(card);
-    lv_obj_set_size(back, 130, 48);
-    lv_obj_align(back, LV_ALIGN_BOTTOM_LEFT, 20, -18);
-    lv_obj_set_style_radius(back, 16, 0);
-    lv_obj_set_style_bg_color(back, lv_color_hex(0x222222), 0);
-    lv_obj_set_style_border_color(back, lv_color_hex(0x555555), 0);
-    lv_obj_set_style_border_width(back, 1, 0);
-    lv_obj_set_style_shadow_width(back, 0, 0);
-    lv_obj_t *bl = lv_label_create(back);
-    lv_label_set_text(bl, "Back");
-    lv_obj_set_style_text_color(bl, lv_color_hex(0xDDDDDD), 0);
-    lv_obj_set_style_text_font(bl, &lv_font_montserrat_16, 0);
-    lv_obj_center(bl);
-    lv_obj_add_event_cb(back, upd_close_cb, LV_EVENT_CLICKED, NULL);
-
-    g_upd_install = lv_btn_create(card);
-    lv_obj_set_size(g_upd_install, 130, 48);
-    lv_obj_align(g_upd_install, LV_ALIGN_BOTTOM_RIGHT, -20, -18);
-    lv_obj_set_style_radius(g_upd_install, 16, 0);
-    lv_obj_set_style_bg_color(g_upd_install, lv_color_hex(theme_accent()), 0);
-    lv_obj_set_style_shadow_width(g_upd_install, 0, 0);
-    lv_obj_t *il = lv_label_create(g_upd_install);
-    lv_label_set_text(il, "Install");
-    lv_obj_set_style_text_color(il, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_text_font(il, &lv_font_montserrat_16, 0);
-    lv_obj_center(il);
-    lv_obj_add_event_cb(g_upd_install, upd_install_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_flag(g_upd_install, LV_OBJ_FLAG_HIDDEN);
-    lv_timer_handler();
-
+    upd_show_page(0);
+    upd_set_state(US_IDLE, "Tap Check for updates to look for a new release.");
     upd_show_info();
-    g_upd_want_check = true;                 // loop() runs the check outside LVGL events
+    lv_timer_handler();
 }
 static void cards_open_update_cb(lv_event_t *) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
-    upd_open_and_check();
+    upd_open();
 }
 static void cards_on_night_upd_cb(lv_event_t *e) {
     lv_obj_t *sw = lv_event_get_target(e);
@@ -17165,6 +18330,8 @@ void loop() {
             // wake path then restored to the wrong screen.
         } else if (g_hint_modal) {
             // App switch hint prompt is modal: only its No / Yes buttons work.
+        } else if (g_upd_modal) {
+            // The update centre is modal: its own buttons own every gesture.
         } else if (time_card_is_open()) {
             // The manual-clock card is modal: it owns every gesture.  Swiping
             // down is the second way out of it (Cancel is the first), which
@@ -17174,8 +18341,8 @@ void loop() {
             time_card_open();
         } else if (current_screen == SCREEN_BATTERY && ev == SWIPE_DOWN) {
             // Swipe down on the Battery screen opens SOFTWARE UPDATE -- the
-            // same panel as Settings > Update Now, and starts the check.
-            upd_open_and_check();
+            // same panel as Settings > Update Now.  No WiFi until Check.
+            upd_open();
         } else if (current_screen == SCREEN_FACE && ev == SWIPE_UP) {
             xander_enter();
         } else if (ev == SWIPE_UP) {
@@ -17197,8 +18364,11 @@ void loop() {
                 if (ev == SWIPE_LEFT)  cf_goto(g_cf_index + 1, true);
                 if (ev == SWIPE_RIGHT) cf_goto(g_cf_index - 1, true);
             } else {
-                if (ev == SWIPE_LEFT)  goto_screen(current_screen + 1);
-                if (ev == SWIPE_RIGHT) goto_screen(current_screen - 1);
+                // Only the four main tabs cycle.  From Battery, LEFT used to
+                // pass 4 = SCREEN_FACES and open the Watch Faces list; wrap the
+                // index here so Battery -> Face goes straight to the clock face.
+                if (ev == SWIPE_LEFT)  goto_screen((current_screen + 1) % (SCREEN_BATTERY + 1));
+                if (ev == SWIPE_RIGHT) goto_screen((current_screen + SCREEN_BATTERY) % (SCREEN_BATTERY + 1));
             }
         }
     }
