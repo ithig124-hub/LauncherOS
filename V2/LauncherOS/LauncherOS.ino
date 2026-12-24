@@ -3293,6 +3293,10 @@ static void notif_on_disconnect();
 #define WB_STATUS_FILL(buf, n) wb_status_fill(buf, n)
 #define WB_FACE_COMMIT(buf, len, id_out, id_n, err, errn) wb_face_commit(buf, len, id_out, id_n, err, errn)
 #define WB_HINT(to) wb_show_hint(to)
+static int wb_batt_level() { return (g_has_pmu && g_batt_pct >= 0 && g_batt_pct <= 100) ? g_batt_pct : -1; }
+static long long wb_time_now() { time_t t = time(nullptr); return (long long)t >= 1700000000LL ? (long long)t : -1; }
+#define WB_BATTERY_PCT() wb_batt_level()
+#define WB_TIME_NOW() wb_time_now()
 #define WB_NOTIF_LINE(line) notif_add_line(line)
 #define WB_DISCONNECTED() notif_on_disconnect()
 // ============================================================================
@@ -3342,6 +3346,16 @@ static void notif_on_disconnect();
 //                                          note for that OS, bad = unknown target)
 //    PHONE <name>                         -> "OK PHONE" / "ERR phone name"
 //                                         (phone name for last_phone.txt)
+//    NOTIF|app|title|text|unix_time       -> "OK NOTIF" / "ERR notif syntax" /
+//                                            "ERR notif time"  (one phone
+//                                            notification; see notif-protocol.md;
+//                                            fields have no '|' or newline)
+//    BATTERY                              -> "BATTERY <0-100>" / "ERR no_battery"
+//    TIME                                 -> "TIME <unix_seconds>" / "ERR no_time"
+//    NOTIF                                -> "OK notif" (capability probe)
+//    LS /WATCH/fonts                      -> "ITEM <name> <size>" lines, then
+//                                            "ENDLIST <count>" / "ERR ls path"
+//    MEDIA <PLAY|PAUSE|NEXT|PREV|STOP>    -> "OK media" / "ERR media"
 //  Writing NAME stores the new name (1-20 printable ASCII) and replies
 //  "OK <name>" or "ERR <why>" on CTRL.
 //
@@ -3447,6 +3461,15 @@ static inline bool wb_face_commit_default(const uint8_t *buf, size_t len, char *
 #ifndef WB_DISCONNECTED
 #define WB_DISCONNECTED() do {} while (0)
 #endif
+// Battery percent (0-100) and unix time hooks; return <0 when unknown.
+#ifndef WB_BATTERY_PCT
+static inline int wb_battery_default(void) { return -1; }
+#define WB_BATTERY_PCT() wb_battery_default()
+#endif
+#ifndef WB_TIME_NOW
+static inline long long wb_time_default(void) { time_t t = time(nullptr); return t > 0 ? (long long)t : -1; }
+#define WB_TIME_NOW() wb_time_default()
+#endif
 
 // UUIDs, little endian byte order (BLE_UUID128_INIT takes LSB first).
 static const ble_uuid128_t WB_SVC_UUID  = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x01,0x00,0xc1,0xb7);
@@ -3530,6 +3553,7 @@ static char     g_wb_notif_q[WB_NOTIF_Q][WB_NOTIF_LINE_MAX];
 static uint8_t  g_wb_notif_q_head = 0, g_wb_notif_q_tail = 0;
 static portMUX_TYPE g_wb_notif_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool g_wb_disc_pending = false;
+static volatile uint8_t g_wb_media_cmd = 0;   // last MEDIA key (PLAY/PAUSE/NEXT/PREV/STOP)
 
 #ifdef WB_WITH_UI
 // Settings card widgets (recreated when the Settings screen is rebuilt)
@@ -4107,6 +4131,54 @@ static void wb_handle_notif(const char *line) {
     wb_notify("OK NOTIF\n");
 }
 
+// ---- INFO JSON (name, proto, battery, time) --------------------------------
+static void wb_info_json(char *out, size_t n) {
+    int b = WB_BATTERY_PCT();
+    long long t = WB_TIME_NOW();
+    char bb[8], tb[24];
+    if (b < 0 || b > 100) strcpy(bb, "null"); else snprintf(bb, sizeof(bb), "%d", b);
+    if (t <= 0) strcpy(tb, "null"); else snprintf(tb, sizeof(tb), "%lld", t);
+    snprintf(out, n, "{\"name\":\"%s\",\"proto\":2,\"battery\":%s,\"time\":%s}", g_wb_name, bb, tb);
+}
+
+// ---- LS (list /WATCH/fonts or /WATCH/faces) --------------------------------
+static void wb_handle_ls(const char *line) {
+    char path[32];
+    const char *p = line + 2;
+    while (*p == ' ') p++;
+    size_t n = strlen(p);
+    while (n && (p[n - 1] == ' ' || p[n - 1] == '/')) n--;
+    if (n >= sizeof(path)) { wb_notify("ERR ls path\n"); return; }
+    memcpy(path, p, n); path[n] = 0;
+    if (strcmp(path, "/WATCH/fonts") != 0 && strcmp(path, "/WATCH/faces") != 0) {
+        wb_notify("ERR ls path\n");
+        return;
+    }
+    int count = 0;
+    File d = SD_MMC.open(path);
+    if (d && d.isDirectory()) {
+        File e;
+        while ((e = d.openNextFile())) {
+            if (!e.isDirectory()) {
+                const char *nm = e.name();
+                const char *base = strrchr(nm, '/');
+                if (base) nm = base + 1;
+                if (nm[0] && nm[0] != '.') {
+                    char out[120];
+                    snprintf(out, sizeof(out), "ITEM %.70s %u\n", nm, (unsigned)e.size());
+                    wb_notify(out);
+                    count++;
+                }
+            }
+            e.close();
+        }
+        d.close();
+    }
+    char out[32];
+    snprintf(out, sizeof(out), "ENDLIST %d\n", count);
+    wb_notify(out);
+}
+
 // ---- CTRL commands ---------------------------------------------------------
 static void wb_handle_ctrl(const char *line_in) {
     char line[516];
@@ -4118,9 +4190,39 @@ static void wb_handle_ctrl(const char *line_in) {
 
     if (!strcmp(line, "PING")) { wb_notify("PONG\n"); return; }
     if (!strcmp(line, "INFO")) {
-        char out[120];
-        snprintf(out, sizeof(out), "INFO {\"name\":\"%s\",\"proto\":2}\n", g_wb_name);
+        char js[128], out[136];
+        wb_info_json(js, sizeof(js));
+        snprintf(out, sizeof(out), "INFO %s\n", js);
         wb_notify(out);
+        return;
+    }
+    if (!strcmp(line, "BATTERY")) {
+        int b = WB_BATTERY_PCT();
+        if (b < 0 || b > 100) { wb_notify("ERR no_battery\n"); return; }
+        char out[24];
+        snprintf(out, sizeof(out), "BATTERY %d\n", b);
+        wb_notify(out);
+        return;
+    }
+    if (!strcmp(line, "TIME")) {
+        long long t = WB_TIME_NOW();
+        if (t <= 0) { wb_notify("ERR no_time\n"); return; }
+        char out[32];
+        snprintf(out, sizeof(out), "TIME %lld\n", t);
+        wb_notify(out);
+        return;
+    }
+    if (!strcmp(line, "NOTIF")) { wb_notify("OK notif\n"); return; }
+    if (!strncmp(line, "LS", 2) && (line[2] == ' ' || line[2] == 0)) { wb_handle_ls(line); return; }
+    if (!strncmp(line, "MEDIA", 5) && (line[5] == ' ' || line[5] == 0)) {
+        const char *k = line + 5;
+        while (*k == ' ') k++;
+        uint8_t c = wb_ieq(k, "PLAY") ? 1 : wb_ieq(k, "PAUSE") ? 2 :
+                    wb_ieq(k, "NEXT") ? 3 : wb_ieq(k, "PREV") ? 4 : wb_ieq(k, "STOP") ? 5 : 0;
+        if (!c) { wb_notify("ERR media\n"); return; }
+        g_wb_media_cmd = c;
+        WB_LOG("[wb] media %s\n", k);
+        wb_notify("OK media\n");
         return;
     }
     if (!strncmp(line, "M|", 2)) { wb_handle_music(line); return; }
@@ -4378,9 +4480,9 @@ static int wb_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
                    ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         if (which == WB_CH_INFO) {
-            char out[96];
-            int n = snprintf(out, sizeof(out), "{\"name\":\"%s\",\"proto\":2}", g_wb_name);
-            return os_mbuf_append(ctxt->om, out, (uint16_t)n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+            char out[128];
+            wb_info_json(out, sizeof(out));
+            return os_mbuf_append(ctxt->om, out, (uint16_t)strlen(out)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         return BLE_ATT_ERR_UNLIKELY;
     }
@@ -4579,6 +4681,7 @@ static void wb_service() {
         g_wb_music_pending = false;
         WB_MUSIC_CHANGED();
     }
+    if (g_wb_media_cmd) g_wb_media_cmd = 0;   // MEDIA key acknowledged; consumed
     // App switch hint (H| line): show the prompt in loop().
     if (g_wb_hint_pending) {
         g_wb_hint_pending = false;
@@ -4754,6 +4857,7 @@ static bool wb_boot() {
 }
 
 #endif // WATCH_BLE_H
+
 
 // BLE stopped itself after 10 s with no phone: show it as off in Settings.
 static void wb_ui_off() {

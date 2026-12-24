@@ -16,6 +16,18 @@ No new service or characteristic is used.
 | `text` | Notification body |
 | `unix_time` | Seconds since 1970-01-01 UTC, decimal. `0` = no time shown |
 
+## Other companion commands
+
+- `PING` -> `PONG`
+- `BATTERY` -> `BATTERY <0-100>`, or `ERR no_battery` when the PMU cannot be read
+- `TIME` -> `TIME <unix_seconds>`, or `ERR no_time` when the clock is not set
+- `NOTIF` -> `OK notif` (capability probe used by DualCore Connect 4.6.2)
+- `NOTIF|app|title|text|unix_time` -> `OK NOTIF`
+- `LS /WATCH/fonts` -> `ITEM <name> <size>` lines, then `ENDLIST <count>`
+- `LS /WATCH/faces` -> the same for watch face folders
+- `MEDIA <PLAY|PAUSE|NEXT|PREV|STOP>` -> `OK media`, or `ERR media`
+- `INFO` -> `INFO {"name":"...","proto":2,"battery":<n|null>,"time":<unix|null>}`
+
 ## Rules
 
 - A field must not contain `|` or a newline. One line must be under 380 bytes
