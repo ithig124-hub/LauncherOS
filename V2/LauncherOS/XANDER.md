@@ -227,9 +227,69 @@ substitute (`music`, `martial arts`) is the reliable fix.
 
 ## LauncherOS commands
 
-Enter with **swipe up** from the clock face → **COMMAND**, then type or tap a
-chip. Exit with **swipe down**. Left/right still move between Puzzles, Home and
-Knowledge.
+Enter with **swipe up** from the clock face; it always opens the home
+conversation card. **Swipe down** on the clock face opens Notifications. Exit
+Xander with **swipe down** from the newest message, or with the **exit** button
+in the bottom bar. Left/right still move between Puzzles, Home, Knowledge and
+Stories.
+
+The manual clock card is not on the clock face. It stays one **swipe up** from
+the **Battery** screen. The clock face has no Settings pill; Settings opens
+from the Apps screen.
+
+### Look (v1.1.5)
+
+Xander has 3 selectable themes in **Settings → Xander Setup → Theme**, saved in
+NVS as `xander/theme` and loaded at boot. They colour only the Xander screens
+(home, Console, Games, Library, Stories and Xander Setup); the launcher Theme
+row and its 11 palettes are unchanged.
+
+| Theme | Matches | Ground | Card | Gold | Text | Muted | Cool |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Ink & Brass (OG), default | 10:13pm watch photos | `#0B0A0C` | `#0B0A0C` | `#FFC24B` | `#FFFFFF` | `#B39A72` | `#00B4FF` |
+| Moonlit Blue (Image 2) | Image 2, cool theme | `#05070D` | `#0A101C` | `#FFD27A` | `#FFFFFF` | `#8FA3BF` | `#22D3FF` |
+| Watchorn Gold (Image 1) | Image 1, gold theme | `#050403` | `#0B0805` | `#FFC94A` | `#FFFFFF` | `#B89B62` | `#FFC94A` |
+
+Ink & Brass keeps the default 1.1.4 look: near-black cards and rows with a soft
+gold glow, white row text, cyan scrollbar and LIBRARY bookmark border, and a
+gold pill for the active pager dot. Moonlit Blue and Watchorn Gold add the two
+image layouts: vector crescent, ring, waveform, chips, tiles, bubbled gold left
+edge, painted mountain/moon/book hero art, line icons on rows, category-tinted
+row art, gold bottom corners on the gold theme, and theme-specific pager dots.
+The state labels are IDLE (smoke), THINKING and YOU (accent), a good REPLY
+(success) and a failed REPLY (error). The home orb is the card colour with a
+coloured ring, inner hairline and state glyph.
+
+v1.1.6: the 22 px Montserrat font is back for the OG home reply text. Space
+came from LVGL widgets the launcher does not use (animimg, checkbox, roller,
+table, list, tileview, basic theme, grid layout).
+
+Xander Setup stays open on vertical swipes (they scroll the list). Only the
+**Back** row or a swipe right leaves it.
+
+### Home conversation screen (v7.4)
+
+The Xander home page is a conversation card with three states:
+
+| State | Label | What you see |
+| --- | --- | --- |
+| Idle | `IDLE` | Greeting line, dimmed |
+| Thinking | `THINKING` | `Thinking...` and a breathing orb (only animation) |
+| Reply | `REPLY` | The answer at 22 pt, about 160 characters visible |
+| You | `YOU` | Your earlier ask, shown when browsing history |
+
+- Long answers auto-scroll once (down, hold, then back). Tap the answer to show
+the whole line in a pill.
+- The last 5 messages (your ask and his reply) stay in RAM for this session.
+Swipe **up** on the home page to step back through them, swipe **down** to step
+forward. Swipe down on the newest message exits Xander.
+- Quick-ask row: **Time**, **Battery**, **Funny** (also typed as `joke`,
+`tell me a joke`, `something funny`, `make me laugh`).
+- The Teach / Trial / Library / Stories doors and the **ASK ME SOMETHING**
+button are below the quick-ask row. The old home progress bars were removed to
+make room.
+- The Xander settings in NVS are unchanged: `xander/voice`, `aon`, `blim`,
+`bootmic`, the stat keys and the charm setting.
 
 ### Clock
 
@@ -416,6 +476,7 @@ All in `LauncherOS.ino`, Xander module:
 | `kPhrase` | `{ "words", XI_INTENT }` | exact system command |
 | `kOs` | `{ "joinedkey", "AppName" }` | launch handle, name or mood |
 | `kChips` | `{ "Label", XI_INTENT }` | tappable console chip |
+| `X_R_JOKE` | `"one liner"` | quick-ask Funny replies |
 | `x_do()` | `case XI_...:` | what the intent actually does |
 | `x_is_filler()` | word | ignored around/inside phrases |
 

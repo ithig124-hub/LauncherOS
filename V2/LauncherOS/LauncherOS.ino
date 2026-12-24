@@ -545,6 +545,8 @@ static void launcher_style_save();
 static void rebuild_all_screens_and_reload(int keep_current);
 static void populate_apps_coverflow(lv_obj_t *parent);
 static void populate_apps_grid(lv_obj_t *parent);
+static void apps_header_grid(lv_obj_t *s);
+static void apps_header_carousel(lv_obj_t *s);
 static void cards_on_hints_cb(lv_event_t *e);
 static const char *wb_scr_name();
 static bool wb_status_fill(char *buf, size_t n);
@@ -594,6 +596,9 @@ static const esp_partition_t *bk_home();                       // v2.10
 static const esp_partition_t *bk_transit();                    // v2.10
 static void show_wallpaper_picker();
 static void show_developer_info();
+static void settings_build();
+static void settings_clock_cb(lv_event_t *e);
+static lv_obj_t *g_set_bright_lbl = nullptr;
 static void show_factory_reset_modal();
 static bool loader_ring_start(lv_obj_t *scr);
 static void loader_ring_stop();
@@ -601,6 +606,7 @@ static void cf_goto(int i, bool animate);
 // ---- v1.0 XANDER forward declarations (module defined before setup()) -----
 static void xander_open_home_cb(lv_event_t *e);
 static void xander_open_settings_cb(lv_event_t *e);
+static void x_stats_load();
 // ============================================================================
 
 // ============================================================================
@@ -970,6 +976,13 @@ static bool point_on_scroll_list(int32_t px, int32_t py) {
     lv_obj_t *scr = lv_scr_act();
     return scr && x_hit_scroll_list(scr, &p, 0);
 }
+// v1.1.6: true on every Settings screen (Settings, Xander Setup, Developer,
+// Wallpaper picker, Watch Faces, Photos).  Gestures there only scroll; the
+// user leaves with the explicit "<- Settings" pill or a Back row.
+static bool settings_context_active();
+// v1.1.6: on the main Settings screen a clear horizontal swipe still changes
+// screen; a drag that is mostly vertical (a scroll with sideways drift) does not.
+static bool settings_swipe_ok(bool horiz, int32_t dx, int32_t dy, bool on_list);
 
 static int32_t  ts_x = 0, ts_y = 0;
 static uint32_t ts_ms = 0;
@@ -1077,7 +1090,13 @@ static void my_touchpad_read(lv_indev_drv_t *drv, lv_indev_data_t *data) {
             // so it is left to LVGL and the screen stays put.  Horizontal always
             // navigates -- nothing in this UI scrolls sideways except the
             // carousel, which handles its own swipes.
-            bool gestureSwipe = horiz || (vert && !point_on_scroll_list(ts_x, ts_y));
+            // v1.1.6: on Settings screens a drag only scrolls the list.  A
+            // clear horizontal swipe on the main Settings screen still moves
+            // screen; sideways drift during a scroll does not.
+            bool on_list = point_on_scroll_list(ts_x, ts_y);
+            bool gestureSwipe = settings_context_active()
+                                ? settings_swipe_ok(horiz, dx, dy, on_list)
+                                : (horiz || (vert && !on_list));
 
             USBSerial.printf("[TOUCH] End  dx=%d dy=%d dur=%lu\n",
                              dx, dy, (unsigned long)dur);
@@ -3009,6 +3028,27 @@ static void wf_init() {
     wf_load_active();
 }
 
+// v7.2: shared small nav pill for the dark-navy / cyan Settings look.
+static lv_obj_t *nav_pill(lv_obj_t *parent, const char *txt, lv_align_t al,
+                          int x, int y, lv_event_cb_t cb) {
+    lv_obj_t *b = lv_btn_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, 104, 36);
+    lv_obj_align(b, al, x, y);
+    lv_obj_set_style_radius(b, 18, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x0C1526), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x00E5FF), 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    return b;
+}
+
 static void wf_faces_back_cb(lv_event_t *) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
     goto_screen(SCREEN_SETTINGS);
@@ -3017,23 +3057,18 @@ static void wf_faces_back_cb(lv_event_t *) {
 static void wf_build_faces_screen() {
     lv_obj_t *s = lv_obj_create(NULL);
     screens[SCREEN_FACES] = s;
-    lv_obj_set_style_bg_color(s, lv_color_hex(theme_bg()), 0);
+    lv_obj_set_style_bg_color(s, lv_color_hex(0x050A16), 0);
     lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
     lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *back = lv_label_create(s);
-    lv_label_set_text(back, LV_SYMBOL_LEFT "  Settings");
-    lv_obj_set_style_text_color(back, lv_color_hex(theme_primary()), 0);
-    lv_obj_set_style_text_font(back, &lv_font_montserrat_18, 0);
-    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 20, 22);
-    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(back, wf_faces_back_cb, LV_EVENT_CLICKED, NULL);
+    nav_pill(s, LV_SYMBOL_LEFT "  Settings", LV_ALIGN_TOP_LEFT, 14, 14, wf_faces_back_cb);
+    nav_pill(s, LV_SYMBOL_HOME "  Clock", LV_ALIGN_TOP_RIGHT, -14, 14, settings_clock_cb);
 
     lv_obj_t *title = lv_label_create(s);
     lv_label_set_text(title, "Watch Faces");
     lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 54);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 62);
 
     lv_obj_t *list = lv_obj_create(s);
     lv_obj_set_size(list, LCD_WIDTH - 24, LCD_HEIGHT - 130);
@@ -3253,9 +3288,13 @@ static void wb_ui_off();                 // Settings switch + text when BLE auto
 static bool wb_status_fill(char *buf, size_t n);
 static bool wb_face_commit(const uint8_t *buf, size_t len, char *id_out, size_t id_n, char *err, size_t errn);
 static void wb_show_hint(const char *to);
+static void notif_add_line(const char *line);    // notifications module below
+static void notif_on_disconnect();
 #define WB_STATUS_FILL(buf, n) wb_status_fill(buf, n)
 #define WB_FACE_COMMIT(buf, len, id_out, id_n, err, errn) wb_face_commit(buf, len, id_out, id_n, err, errn)
 #define WB_HINT(to) wb_show_hint(to)
+#define WB_NOTIF_LINE(line) notif_add_line(line)
+#define WB_DISCONNECTED() notif_on_disconnect()
 // ============================================================================
 //  watch_ble.h -- Bluetooth LE companion link for LauncherOS
 // ----------------------------------------------------------------------------
@@ -3402,6 +3441,12 @@ static inline bool wb_face_commit_default(const uint8_t *buf, size_t len, char *
 #ifndef WB_HINT
 #define WB_HINT(to) do { (void)(to); } while (0)
 #endif
+#ifndef WB_NOTIF_LINE
+#define WB_NOTIF_LINE(line) do { (void)(line); } while (0)
+#endif
+#ifndef WB_DISCONNECTED
+#define WB_DISCONNECTED() do {} while (0)
+#endif
 
 // UUIDs, little endian byte order (BLE_UUID128_INIT takes LSB first).
 static const ble_uuid128_t WB_SVC_UUID  = BLE_UUID128_INIT(0x10,0x0a,0x9e,0x8d,0x7c,0x2f,0x3e,0x9a,0x1f,0x4b,0x4e,0x6a,0x01,0x00,0xc1,0xb7);
@@ -3477,6 +3522,14 @@ static char     g_wb_peer_name[44] = "";
 static bool     g_wb_phone_saved = false;
 static volatile bool g_wb_hint_pending = false;
 static char     g_wb_hint_to[16] = "";
+
+// Pending NOTIF| lines (written by the BLE task, drained in loop())
+#define WB_NOTIF_Q 4
+#define WB_NOTIF_LINE_MAX 400
+static char     g_wb_notif_q[WB_NOTIF_Q][WB_NOTIF_LINE_MAX];
+static uint8_t  g_wb_notif_q_head = 0, g_wb_notif_q_tail = 0;
+static portMUX_TYPE g_wb_notif_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool g_wb_disc_pending = false;
 
 #ifdef WB_WITH_UI
 // Settings card widgets (recreated when the Settings screen is rebuilt)
@@ -4032,6 +4085,28 @@ static void wb_handle_music(const char *line) {
     g_wb_music_pending = true;
 }
 
+// ---- NOTIF (phone -> watch) ------------------------------------------------
+// NOTIF|app|title|text|unix_time  -> "OK NOTIF" / "ERR notif syntax|time"
+// Queued here (BLE task); the sketch applies it in loop() via WB_NOTIF_LINE.
+static void wb_handle_notif(const char *line) {
+    if (strncmp(line, "NOTIF|", 6) != 0) { wb_notify("ERR notif syntax\n"); return; }
+    const char *p  = line + 6;
+    const char *p1 = strchr(p, '|');
+    const char *p2 = p1 ? strchr(p1 + 1, '|') : nullptr;
+    const char *pt = p2 ? strrchr(p2 + 1, '|') : nullptr;
+    if (!pt) { wb_notify("ERR notif syntax\n"); return; }
+    for (const char *c = pt + 1; *c; c++)
+        if (*c < '0' || *c > '9') { wb_notify("ERR notif time\n"); return; }
+    portENTER_CRITICAL(&g_wb_notif_mux);
+    if ((uint8_t)((g_wb_notif_q_head + 1) % WB_NOTIF_Q) == g_wb_notif_q_tail)
+        g_wb_notif_q_tail = (uint8_t)((g_wb_notif_q_tail + 1) % WB_NOTIF_Q);  // full: drop oldest
+    strncpy(g_wb_notif_q[g_wb_notif_q_head], line, WB_NOTIF_LINE_MAX - 1);
+    g_wb_notif_q[g_wb_notif_q_head][WB_NOTIF_LINE_MAX - 1] = 0;
+    g_wb_notif_q_head = (uint8_t)((g_wb_notif_q_head + 1) % WB_NOTIF_Q);
+    portEXIT_CRITICAL(&g_wb_notif_mux);
+    wb_notify("OK NOTIF\n");
+}
+
 // ---- CTRL commands ---------------------------------------------------------
 static void wb_handle_ctrl(const char *line_in) {
     char line[516];
@@ -4050,6 +4125,7 @@ static void wb_handle_ctrl(const char *line_in) {
     }
     if (!strncmp(line, "M|", 2)) { wb_handle_music(line); return; }
     if (!strncmp(line, "H|", 2)) { wb_handle_hint(line); return; }
+    if (!strncmp(line, "NOTIF|", 6)) { wb_handle_notif(line); return; }
     if (!strncmp(line, "PHONE", 5) && (line[5] == ' ' || line[5] == 0)) {
         const char *nm = (line[5] == ' ') ? line + 6 : "";
         char clean[44];
@@ -4204,6 +4280,7 @@ static int wb_gap_event(struct ble_gap_event *event, void *arg) {
         case BLE_GAP_EVENT_DISCONNECT:
             g_wb_conn = BLE_HS_CONN_HANDLE_NONE;
             g_wb_adv = false;
+            g_wb_disc_pending = true;
             wb_abort_upload(true);          // never leave a half file behind
             wb_face_release();              // drop a half face
             g_wb_stat_last[0] = 0;
@@ -4428,6 +4505,7 @@ static void wb_stop() {
     g_wb_started = false;
     g_wb_synced = false;
     g_wb_conn = BLE_HS_CONN_HANDLE_NONE;
+    g_wb_disc_pending = true;
     g_wb_try_ms = 0;
     g_wb_stat_last[0] = 0;
     g_wb_stat_first = true;
@@ -4508,6 +4586,28 @@ static void wb_service() {
         strncpy(to, g_wb_hint_to, sizeof(to) - 1);
         to[sizeof(to) - 1] = 0;
         WB_HINT(to);
+    }
+    // Pending NOTIF| lines (BLE task -> loop()).
+    for (;;) {
+        static char nl[WB_NOTIF_LINE_MAX];
+        bool have = false;
+        portENTER_CRITICAL(&g_wb_notif_mux);
+        if (g_wb_notif_q_tail != g_wb_notif_q_head) {
+            strcpy(nl, g_wb_notif_q[g_wb_notif_q_tail]);
+            g_wb_notif_q_tail = (uint8_t)((g_wb_notif_q_tail + 1) % WB_NOTIF_Q);
+            have = true;
+        }
+        portEXIT_CRITICAL(&g_wb_notif_mux);
+        if (!have) break;
+        WB_NOTIF_LINE(nl);
+    }
+    // Phone disconnected or Bluetooth stopped: drop pending, tell the sketch.
+    if (g_wb_disc_pending) {
+        g_wb_disc_pending = false;
+        portENTER_CRITICAL(&g_wb_notif_mux);
+        g_wb_notif_q_head = g_wb_notif_q_tail = 0;
+        portEXIT_CRITICAL(&g_wb_notif_mux);
+        WB_DISCONNECTED();
     }
     // S| status line: every 2 s or when a value changes.  The fill function
     // runs at most every 500 ms and only while a phone is connected.
@@ -5015,6 +5115,9 @@ static void build_screen_face() {
     lv_obj_set_style_text_opa(xhint, 120, 0);
     lv_obj_set_style_text_font(xhint, &lv_font_montserrat_12, 0);
     lv_obj_align(xhint, LV_ALIGN_BOTTOM_MID, 0, -10);
+
+    // v1.1.1: the Settings pill was removed from the clock face on request.
+    // Settings is still one swipe left away under Apps.
 
     refresh_wallpaper();
     update_face_time();
@@ -5576,7 +5679,7 @@ static void show_launch_confirm(int idx) {
     lv_obj_t *name = lv_label_create(card);
     lv_label_set_text(name, g_apps[idx].name.c_str());
     lv_obj_set_style_text_color(name, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(name, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_font(name, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(name, LCD_WIDTH - 120);
     lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
@@ -5976,7 +6079,7 @@ static void populate_app_list() {
         lv_obj_t *t1 = lv_label_create(wrap);
         lv_label_set_text(t1, "No apps yet");
         lv_obj_set_style_text_color(t1, lv_color_hex(0xCCCCCC), 0);
-        lv_obj_set_style_text_font(t1, &lv_font_montserrat_22, 0);
+        lv_obj_set_style_text_font(t1, &lv_font_montserrat_20, 0);
         lv_obj_align(t1, LV_ALIGN_CENTER, 0, 10);
 
         lv_obj_t *t2 = lv_label_create(wrap);
@@ -6066,6 +6169,13 @@ static void build_screen_apps() {
     lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
     lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
 
+    if (g_launcher_style == LS_GRID) {
+        apps_header_grid(s);
+        lv_obj_set_style_bg_color(s, lv_color_hex(0x050A16), 0);
+    } else if (g_launcher_style == LS_COVERFLOW) {
+        apps_header_carousel(s);
+        lv_obj_set_style_bg_color(s, lv_color_hex(0x040A14), 0);
+    } else {
     // Title
     lv_obj_t *h1 = lv_label_create(s);
     lv_label_set_text(h1, "Apps");
@@ -6100,6 +6210,7 @@ static void build_screen_apps() {
     lv_obj_set_style_text_color(h2, lv_color_hex(0x8A8A8A), 0);
     lv_obj_set_style_text_font(h2, &lv_font_montserrat_12, 0);
     lv_obj_align(h2, LV_ALIGN_TOP_LEFT, 24, 58);
+    }
 
     // Scrollable single-column pill list (v6.3).
     // flex flow column + wrap-disabled so each pill is its own row;
@@ -6108,8 +6219,16 @@ static void build_screen_apps() {
     // populate_app_list() emits favs, an LV_PCT(100) divider, then the
     // rest, and the column layout naturally stacks them top-to-bottom.
     g_list_widget = lv_obj_create(s);
-    lv_obj_set_size(g_list_widget, LCD_WIDTH - 30, LCD_HEIGHT - 130);
-    lv_obj_align(g_list_widget, LV_ALIGN_TOP_MID, 0, 84);
+    if (g_launcher_style == LS_GRID) {
+        lv_obj_set_size(g_list_widget, LCD_WIDTH - 16, LCD_HEIGHT - 102);
+        lv_obj_align(g_list_widget, LV_ALIGN_TOP_MID, 0, 98);
+    } else if (g_launcher_style == LS_COVERFLOW) {
+        lv_obj_set_size(g_list_widget, LCD_WIDTH, LCD_HEIGHT);
+        lv_obj_align(g_list_widget, LV_ALIGN_TOP_MID, 0, 0);
+    } else {
+        lv_obj_set_size(g_list_widget, LCD_WIDTH - 30, LCD_HEIGHT - 130);
+        lv_obj_align(g_list_widget, LV_ALIGN_TOP_MID, 0, 84);
+    }
     lv_obj_set_style_bg_opa(g_list_widget, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(g_list_widget, 0, 0);
     lv_obj_set_style_pad_all(g_list_widget, 6, 0);
@@ -6139,13 +6258,18 @@ static void build_screen_apps() {
             // clears the flex layout set on g_list_widget above so the
             // coverflow cards can be absolutely positioned by cf_layout().
             lv_obj_set_layout(g_list_widget, 0);
+            lv_obj_set_style_pad_all(g_list_widget, 0, 0);
+            lv_obj_set_style_border_width(g_list_widget, 0, 0);
             lv_obj_clear_flag(g_list_widget, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_clear_flag(g_list_widget, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_set_scrollbar_mode(g_list_widget, LV_SCROLLBAR_MODE_OFF);
             populate_apps_coverflow(g_list_widget);
             break;
         case LS_GRID:
             lv_obj_set_flex_flow(g_list_widget, LV_FLEX_FLOW_ROW_WRAP);
-            lv_obj_set_style_pad_column(g_list_widget, APP_PILL_GAP, 0);
+            lv_obj_set_style_pad_all(g_list_widget, 6, 0);
+            lv_obj_set_style_pad_row(g_list_widget, 10, 0);
+            lv_obj_set_style_pad_column(g_list_widget, 10, 0);
             lv_obj_set_flex_align(g_list_widget,
                                   LV_FLEX_ALIGN_CENTER,
                                   LV_FLEX_ALIGN_START,
@@ -6158,12 +6282,14 @@ static void build_screen_apps() {
             break;
     }
 
-    // Footer hint
-    lv_obj_t *foot = lv_label_create(s);
-    lv_label_set_text(foot, LV_SYMBOL_LEFT "  face   ·   settings  " LV_SYMBOL_RIGHT);
-    lv_obj_set_style_text_color(foot, lv_color_hex(0x7A7A7A), 0);
-    lv_obj_set_style_text_font(foot, &lv_font_montserrat_12, 0);
-    lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, -10);
+    // Footer hint (pill list only; grid and carousel use the full screen)
+    if (g_launcher_style == LS_PILL) {
+        lv_obj_t *foot = lv_label_create(s);
+        lv_label_set_text(foot, LV_SYMBOL_LEFT "  face   ·   settings  " LV_SYMBOL_RIGHT);
+        lv_obj_set_style_text_color(foot, lv_color_hex(0x7A7A7A), 0);
+        lv_obj_set_style_text_font(foot, &lv_font_montserrat_12, 0);
+        lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, -10);
+    }
 }
 
 // ============================================================================
@@ -6232,7 +6358,7 @@ static void add_wp_tile(lv_obj_t *parent, int idx) {
     lv_obj_t *ic = lv_label_create(tile);
     lv_label_set_text(ic, LV_SYMBOL_IMAGE);
     lv_obj_set_style_text_color(ic, lv_color_hex(isCur ? 0xFFD060 : 0x00E5FF), 0);
-    lv_obj_set_style_text_font(ic, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_font(ic, &lv_font_montserrat_20, 0);
     lv_obj_align(ic, LV_ALIGN_TOP_LEFT, 0, 0);
 
     // Name label
@@ -6281,219 +6407,7 @@ static void settings_rebuild_wp_grid() {
 //  picker opens from the "Wallpaper" action card.
 // ============================================================================
 static void build_screen_settings() {
-    lv_obj_t *s = lv_obj_create(NULL);
-    screens[SCREEN_SETTINGS] = s;
-    lv_obj_set_style_bg_color(s, lv_color_hex(theme_bg()), 0);
-    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
-
-    // Title
-    lv_obj_t *h1 = lv_label_create(s);
-    lv_label_set_text(h1, "Settings");
-    lv_obj_set_style_text_color(h1, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(h1, &lv_font_montserrat_28, 0);
-    lv_obj_align(h1, LV_ALIGN_TOP_LEFT, 24, 22);
-
-    lv_obj_t *h2 = lv_label_create(s);
-    lv_label_set_text(h2, "theme · style · wallpaper · storage");
-    lv_obj_set_style_text_color(h2, lv_color_hex(0x8A8A8A), 0);
-    lv_obj_set_style_text_font(h2, &lv_font_montserrat_12, 0);
-    lv_obj_align(h2, LV_ALIGN_TOP_LEFT, 24, 58);
-
-    // ---- Storage summary cards (from v6.4, unchanged behaviour) -----------
-    lv_obj_t *row = lv_obj_create(s);
-    lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, LCD_WIDTH - 40, 64);
-    lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 82);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(row, 10, 0);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_CLICKABLE);
-
-    auto make_summary_card = [](lv_obj_t *parent, const char *sym,
-                                const char *primary, const char *secondary,
-                                uint32_t accent) {
-        lv_obj_t *card = lv_obj_create(parent);
-        lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, LV_PCT(48), LV_PCT(100));
-        lv_obj_set_style_bg_color(card, lv_color_hex(theme_fg()), 0);
-        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(card, 14, 0);
-        lv_obj_set_style_border_color(card, lv_color_hex(accent), 0);
-        lv_obj_set_style_border_width(card, 1, 0);
-        lv_obj_set_style_pad_all(card, 10, 0);
-        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_clear_flag(card, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *ic = lv_label_create(card);
-        lv_label_set_text(ic, sym);
-        lv_obj_set_style_text_color(ic, lv_color_hex(accent), 0);
-        lv_obj_set_style_text_font(ic, &lv_font_montserrat_20, 0);
-        lv_obj_align(ic, LV_ALIGN_TOP_LEFT, 0, 0);
-        lv_obj_t *p = lv_label_create(card);
-        lv_label_set_text(p, primary);
-        lv_obj_set_style_text_color(p, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_text_font(p, &lv_font_montserrat_16, 0);
-        lv_obj_align(p, LV_ALIGN_TOP_RIGHT, 0, 0);
-        lv_obj_t *sub = lv_label_create(card);
-        lv_label_set_text(sub, secondary);
-        lv_obj_set_style_text_color(sub, lv_color_hex(0x888888), 0);
-        lv_obj_set_style_text_font(sub, &lv_font_montserrat_12, 0);
-        lv_obj_align(sub, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    };
-    char binPrim[16], phPrim[16];
-    snprintf(binPrim, sizeof(binPrim), "%d", g_app_count);
-    snprintf(phPrim,  sizeof(phPrim),  "%d", g_photo_count);
-    make_summary_card(row, LV_SYMBOL_LIST,  binPrim, "apps",       theme_primary());
-    make_summary_card(row, LV_SYMBOL_IMAGE, phPrim,  "wallpapers", theme_accent());
-
-    // ---- Scrollable card list ---------------------------------------------
-    lv_obj_t *list = lv_obj_create(s);
-    lv_obj_set_size(list, LCD_WIDTH - 30, LCD_HEIGHT - 170);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 158);
-    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_style_pad_all(list, 6, 0);
-    lv_obj_set_style_pad_row(list, 10, 0);
-    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
-    lv_obj_set_scroll_dir(list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
-    lv_obj_set_style_bg_color(list, lv_color_hex(theme_accent()), LV_PART_SCROLLBAR);
-    lv_obj_set_style_bg_opa(list, 120, LV_PART_SCROLLBAR);
-    lv_obj_set_style_width(list, 3, LV_PART_SCROLLBAR);
-
-    // 1) Brightness slider
-    card_slider(list, "Brightness", "AMOLED backlight (20-255)",
-                20, 255, g_cur_brightness, cards_on_brightness_cb);
-
-    // 1b) v1.6 power manager: profile, timeout, night mode
-    card_dropdown(list, "Power Profile", "night + low-battery brightness",
-                  "Power Saver\nBalanced\nPerformance",
-                  pm_profile_index(), cards_on_power_profile_cb);
-    card_dropdown(list, "Screen Timeout", "idle seconds before dark",
-                  "10 s\n15 s\n30 s\n60 s",
-                  pm_timeout_index(), cards_on_timeout_cb);
-    card_toggle(list, "Night Mode", "dim now until switched off",
-                g_pmNightManual, cards_on_night_cb);
-    card_toggle(list, "Night Schedule", "22:00 - 07:00 auto dim",
-                g_pmNightSched, cards_on_night_sched_cb);
-    card_toggle(list, "Auto Sleep", "10 min dark -> deep sleep",
-                g_pmDeepOn, cards_on_deep_cb);
-
-    // 2) Theme dropdown
-    {
-        static String theme_opts;
-        theme_opts = "";
-        for (int i = 0; i < theme_count(); i++) {
-            if (i) theme_opts += "\n";
-            theme_opts += theme_name_at(i);
-        }
-        card_dropdown(list, "Theme", "color palette",
-                      theme_opts.c_str(), g_theme_idx, cards_on_theme_cb);
-    }
-
-    // 3) Launcher style dropdown
-    card_dropdown(list, "Launcher Style", "how apps are shown",
-                  "Pill list\n3D CoverFlow\nGrid",
-                  (int)g_launcher_style, cards_on_style_cb);
-
-    // 4) Quick-swap wallpaper dropdown (only when we have >0 wallpapers)
-    if (g_photo_count > 0) {
-        static String wp_opts;
-        wp_opts = "";
-        for (int i = 0; i < g_photo_count; i++) {
-            if (i) wp_opts += "\n";
-            wp_opts += wp_display_name(i);
-        }
-        card_dropdown(list, "Quick Wallpaper", "swap without opening picker",
-                      wp_opts.c_str(), g_photo_idx, cards_on_quick_wp_cb);
-    }
-
-    // 5) Open Wallpaper Picker
-    card_action(list, "Wallpaper", "browse all wallpapers",
-                LV_SYMBOL_IMAGE "  Open", theme_accent(),
-                cards_open_wallpaper_cb);
-
-    // 5a) Custom faces (SD faces from face.json).  Opens from Settings only.
-    card_action(list, "Watch Faces", "switch or delete faces on SD",
-                LV_SYMBOL_LIST "  Open", theme_accent(),
-                cards_open_faces_cb);
-
-    // 5b) Toggle: Bluetooth companion link (off at boot)
-    g_ble_switch = card_toggle(list, "Bluetooth", "companion link; off saves power",
-                g_ble_toggle, cards_on_ble_cb);
-    // 5c) Companion link: Bluetooth name, connection state, Forget
-    wb_add_settings_card(list);
-    // App switch hints: phone may ask to open SpotifyOS / SportOS (off by default)
-    card_toggle(list, "App switch hints", "phone may ask: open SpotifyOS / SportOS",
-                wb_hints_get(), cards_on_hints_cb);
-
-    // 5b) XANDER -- offline companion (open + setup)
-    card_action(list, "Xander", "companion - swipe up from the face",
-                LV_SYMBOL_EYE_OPEN "  Open", theme_primary(),
-                xander_open_home_cb);
-    card_action(list, "Xander Setup", "voice, always-on, stats",
-                LV_SYMBOL_SETTINGS "  Setup", theme_accent(),
-                xander_open_settings_cb);
-
-    // 6) Toggle: WiFi
-    card_toggle(list, "WiFi radio", "resyncs the clock every 12 h",
-                g_wifi_toggle, cards_on_wifi_cb);
-    // 8) Haptics -- hidden rather than merely labelled.  The board exposes no
-    // vibration motor, so this switch could only ever lie.  Flip the constant
-    // when the hardware lands; the handler and the NVS key are already here.
-    static const bool kHapticsFitted = false;
-    if (kHapticsFitted)
-        card_toggle(list, "Haptics", "vibrate on tap",
-                    g_haptics_toggle, cards_on_haptics_cb);
-
-    // 9) WiFi networks (v1.9): scan, enter a password, save it, sync
-    card_action(list, "Join a network", "scan, password, sync time",
-                LV_SYMBOL_WIFI "  Open", theme_primary(),
-                cards_open_wifi_cb);
-    // 9b) Reconnect using what is already saved
-    card_action(list, "Reconnect", "uses the networks already saved",
-                LV_SYMBOL_WIFI "  Run", theme_primary(),
-                cards_reconnect_wifi_cb);
-    // 9c) v2.8 Resync SD: remount the slot and rebuild the lists.  A card
-    // pushed in after boot used to need a power cycle before the launcher
-    // would admit it existed.
-    card_action(list, "Resync SD card", "remount + rescan apps",
-                LV_SYMBOL_REFRESH "  Run", theme_primary(),
-                cards_resync_sd_cb);
-    // 9d) Update Now -- Stable or Experimental channel over WiFi (catalogue Worker)
-    card_action(list, "Update Now", "Stable or Experimental over WiFi",
-                LV_SYMBOL_DOWNLOAD "  Open", theme_primary(),
-                cards_open_update_cb);
-    // 9e) Silent Night Check: 03:00 on charger, screen dark, at most every N days
-    card_toggle(list, "Night updates", "03:00 on charger, screen dark",
-                upd_night_on(), cards_on_night_upd_cb);
-    card_dropdown(list, "Update check days", "night check minimum gap",
-                  "1 day\n7 days\n14 days\n20 days\n30 days\n60 days",
-                  upd_days_index(), cards_on_upd_days_cb);
-
-    // 10) Developer info subview
-    card_action(list, "Developer Info", "heap / build / counts",
-                LV_SYMBOL_EYE_OPEN "  View", theme_primary(),
-                cards_open_developer_cb);
-
-    // 11) Deep sleep
-    card_action(list, "Deep Sleep", "POWER or BOOT wakes it",
-                LV_SYMBOL_POWER "  Sleep", theme_primary(),
-                cards_deep_sleep_cb);
-
-    // 12) Factory reset
-    card_action(list, "Factory Reset", "wipes NVS + reboots",
-                LV_SYMBOL_TRASH "  Reset", theme_danger(),
-                cards_factory_reset_cb);
-
-    // Footer swipe hint
-    lv_obj_t *foot = lv_label_create(s);
-    lv_label_set_text(foot, LV_SYMBOL_LEFT "  apps   ·   battery  " LV_SYMBOL_RIGHT);
-    lv_obj_set_style_text_color(foot, lv_color_hex(0x7A7A7A), 0);
-    lv_obj_set_style_text_font(foot, &lv_font_montserrat_12, 0);
-    lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, -6);
+    settings_build();
 }
 
 // ============================================================================
@@ -6639,7 +6553,7 @@ static void build_screen_battery() {
     lv_obj_t *title = lv_label_create(s);
     lv_label_set_text(title, "Battery");
     lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 24, 22);
 
     lv_obj_t *sub = lv_label_create(s);
@@ -6800,6 +6714,9 @@ static bool      g_tc_have_date = false; // the chip already holds a date
 static bool      g_tc_open  = false;
 
 static bool time_card_is_open() { return g_tc_open; }
+// v1.1.1: the clock face has no Settings pill.  The face keeps only its two
+// vertical swipes (up = Xander, down = Notifications) and the horizontal tab
+// swipe; Settings is reached through Apps.
 
 static const char kTcMon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
 
@@ -8074,80 +7991,566 @@ static void rebuild_all_screens_and_reload(int keep_current) {
 // ============================================================================
 struct WcCarCard {
     lv_obj_t *root;
+    lv_obj_t *art;
+    lv_color_t *buf;
     int       app_idx;
+    int       kind;
 };
 #define COVERFLOW_MAX 24
 static WcCarCard g_cf_cards[COVERFLOW_MAX];
 static int       g_cf_count = 0;
 static int       g_cf_index = 0;
 static lv_obj_t *g_cf_root  = nullptr;
+static lv_obj_t *g_cf_dots[4] = { nullptr, nullptr, nullptr, nullptr };
 
-static void cf_card_tap_cb(lv_event_t *e) {
+// ---- v7.1 compact widget helpers (keeps the reworked loaders small) --------
+#define LUI_CARD   0x0C1526
+#define LUI_LINE   0x2C405E
+#define LUI_CYAN   0x00E5FF
+#define LUI_GREY   0x8494AB
+
+static lv_obj_t *lui_box(lv_obj_t *p, int x, int y, int w, int h,
+                         uint32_t bg, int opa, int r, uint32_t bd, int bw) {
+    lv_obj_t *o = lv_obj_create(p);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_radius(o, r, 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(o, (lv_opa_t)opa, 0);
+    if (bw) {
+        lv_obj_set_style_border_color(o, lv_color_hex(bd), 0);
+        lv_obj_set_style_border_width(o, bw, 0);
+    }
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    return o;
+}
+
+static lv_obj_t *lui_lbl(lv_obj_t *p, const char *t, uint32_t col,
+                         const lv_font_t *f, int w) {
+    lv_obj_t *l = lv_label_create(p);
+    lv_label_set_text(l, t);
+    lv_obj_set_style_text_color(l, lv_color_hex(col), 0);
+    lv_obj_set_style_text_font(l, f, 0);
+    if (w > 0) {
+        lv_obj_set_width(l, w);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    }
+    return l;
+}
+
+// ============================================================================
+//  v7.3 NOTIFICATIONS -- last 10 phone notifications (RAM only, no SD/NVS).
+//  Fed by "NOTIF|app|title|text|unix_time" lines on the BLE CTRL link
+//  (see notif-protocol.md).  Open: swipe down on the clock face.
+// ============================================================================
+#define NOTIF_MAX        10
+#define NOTIF_APP_N      24
+#define NOTIF_TITLE_N    64
+#define NOTIF_TEXT_N     120
+struct NotifItem {
+    char app[NOTIF_APP_N];
+    char title[NOTIF_TITLE_N];
+    char text[NOTIF_TEXT_N];
+    uint32_t ts;
+};
+static NotifItem g_notif[NOTIF_MAX];
+static int       g_notif_n = 0;
+static bool      g_notif_dirty = false;
+static bool      g_notif_open = false;
+static lv_obj_t *g_notif_scr = nullptr;
+static lv_obj_t *g_notif_list = nullptr;
+static lv_obj_t *g_notif_clear = nullptr;
+
+static inline uint32_t notif_bg()     { return g_theme_idx == 0 ? 0x050A16 : theme_bg(); }
+static inline uint32_t notif_card()   { return g_theme_idx == 0 ? LUI_CARD : theme_fg(); }
+static inline uint32_t notif_accent() { return g_theme_idx == 0 ? LUI_CYAN : theme_primary(); }
+static inline uint32_t notif_line()   { return g_theme_idx == 0 ? LUI_LINE : theme_primary(); }
+static inline uint32_t notif_press()  { return g_theme_idx == 0 ? 0x132B47 : theme_fg(); }
+
+static void notif_copy(char *dst, size_t n, const char *src, size_t len) {
+    if (len >= n) len = n - 1;
+    memcpy(dst, src, len);
+    dst[len] = 0;
+}
+
+static void notif_add_line(const char *line) {
+    if (!line || strncmp(line, "NOTIF|", 6) != 0) return;
+    const char *p  = line + 6;
+    const char *p1 = strchr(p, '|');
+    const char *p2 = p1 ? strchr(p1 + 1, '|') : nullptr;
+    const char *pt = p2 ? strrchr(p2 + 1, '|') : nullptr;
+    if (!pt) return;
+    if (g_notif_n >= NOTIF_MAX) g_notif_n = NOTIF_MAX - 1;
+    else g_notif_n++;
+    for (int i = g_notif_n - 1; i > 0; i--) g_notif[i] = g_notif[i - 1];
+    NotifItem &it = g_notif[0];
+    notif_copy(it.app, sizeof(it.app), p, (size_t)(p1 - p));
+    notif_copy(it.title, sizeof(it.title), p1 + 1, (size_t)(p2 - (p1 + 1)));
+    notif_copy(it.text, sizeof(it.text), p2 + 1, (size_t)(pt - (p2 + 1)));
+    it.ts = (uint32_t)strtoul(pt + 1, nullptr, 10);
+    g_notif_dirty = true;
+    USBSerial.printf("[notif] + %s: %s\n", it.app, it.title);
+}
+
+static void notif_on_disconnect() {
+    if (g_notif_n) g_notif_dirty = true;
+    g_notif_n = 0;
+}
+
+static void notif_remove(int idx) {
+    if (idx < 0 || idx >= g_notif_n) return;
+    for (int i = idx; i < g_notif_n - 1; i++) g_notif[i] = g_notif[i + 1];
+    g_notif_n--;
+    g_notif_dirty = true;
+}
+
+static void notif_clear_cb(lv_event_t *) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    if (idx >= 0 && idx < g_app_count) show_launch_confirm(idx);
+    if (g_notif_n) { g_notif_n = 0; g_notif_dirty = true; }
 }
 
-static void cf_anim_x(void *v, int32_t x)    { lv_obj_set_x((lv_obj_t*)v, x); }
-static void cf_anim_w(void *v, int32_t w)    { lv_obj_set_width((lv_obj_t*)v, w); }
-static void cf_anim_h(void *v, int32_t h)    { lv_obj_set_height((lv_obj_t*)v, h); }
-static void cf_anim_opa(void *v, int32_t o)  { lv_obj_set_style_opa((lv_obj_t*)v, o, 0); }
-
-static void cf_animate(lv_obj_t *o, lv_anim_exec_xcb_t fn,
-                       int32_t from, int32_t to, uint32_t dur) {
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, o);
-    lv_anim_set_exec_cb(&a, fn);
-    lv_anim_set_values(&a, from, to);
-    lv_anim_set_time(&a, dur);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_start(&a);
+static void notif_row_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    notif_remove((int)(intptr_t)lv_event_get_user_data(e));
 }
 
-static void cf_layout(bool animate) {
-    if (!g_cf_count) return;
-    const int kActiveW  = 240;
-    const int kActiveH  = 320;
-    const int kSideOffX = 210;
-    const int kSideDiv  = 256;   // scale factor numerator: kSideScale/256
-    const int kSideScale = 200;
-    const int kSideOpa  = 130;
-    const uint32_t dur  = animate ? 220 : 0;
-    const int list_w    = LCD_WIDTH - 30;
+static void notif_close() {
+    if (!g_notif_open) return;
+    g_notif_open = false;
+    g_notif_list = nullptr;
+    g_notif_clear = nullptr;
+    g_notif_scr = nullptr;
+    lv_scr_load_anim(screens[current_screen], LV_SCR_LOAD_ANIM_FADE_ON,
+                     SCREEN_SWITCH_ANIM_MS, 0, true);
+}
 
-    for (int i = 0; i < g_cf_count; i++) {
-        lv_obj_t *card = g_cf_cards[i].root;
-        if (!card) continue;
-        int d = i - g_cf_index;
-        while (d >  g_cf_count / 2) d -= g_cf_count;
-        while (d < -g_cf_count / 2) d += g_cf_count;
-        if (d == 0) {
-            cf_animate(card, cf_anim_x, lv_obj_get_x(card), (list_w - kActiveW) / 2, dur);
-            cf_animate(card, cf_anim_w, lv_obj_get_width(card), kActiveW, dur);
-            cf_animate(card, cf_anim_h, lv_obj_get_height(card), kActiveH, dur);
-            cf_animate(card, cf_anim_opa, lv_obj_get_style_opa(card, LV_PART_MAIN), LV_OPA_COVER, dur);
-            lv_obj_move_foreground(card);
-        } else if (d == 1 || d == -1) {
-            int scaled_w = (kActiveW * kSideScale) / kSideDiv;
-            int scaled_h = (kActiveH * kSideScale) / kSideDiv;
-            int x = (list_w - scaled_w) / 2 + (d > 0 ? kSideOffX : -kSideOffX);
-            cf_animate(card, cf_anim_x, lv_obj_get_x(card), x, dur);
-            cf_animate(card, cf_anim_w, lv_obj_get_width(card), scaled_w, dur);
-            cf_animate(card, cf_anim_h, lv_obj_get_height(card), scaled_h, dur);
-            cf_animate(card, cf_anim_opa, lv_obj_get_style_opa(card, LV_PART_MAIN), kSideOpa, dur);
-        } else {
-            cf_animate(card, cf_anim_x, lv_obj_get_x(card),
-                       d > 0 ? list_w + 40 : -list_w - 40, dur);
-            cf_animate(card, cf_anim_opa, lv_obj_get_style_opa(card, LV_PART_MAIN), LV_OPA_TRANSP, dur);
+static void notif_clock_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    notif_close();
+}
+
+static void notif_refresh() {
+    g_notif_dirty = false;
+    if (!g_notif_list) return;
+    lv_obj_clean(g_notif_list);
+    if (g_notif_n == 0) {
+        lv_obj_t *e = lui_lbl(g_notif_list, "No notifications", 0xFFFFFF,
+                              &lv_font_montserrat_20, LCD_WIDTH - 32);
+        lv_obj_set_style_pad_top(e, 96, 0);
+        lui_lbl(g_notif_list, wb_connected() ? "Phone alerts show here"
+                                             : "Phone not connected",
+                LUI_GREY, &lv_font_montserrat_14, LCD_WIDTH - 32);
+        return;
+    }
+    for (int i = 0; i < g_notif_n; i++) {
+        NotifItem &it = g_notif[i];
+        lv_obj_t *r = lv_obj_create(g_notif_list);
+        lv_obj_remove_style_all(r);
+        lv_obj_set_size(r, LV_PCT(100), 78);
+        lv_obj_set_style_radius(r, 16, 0);
+        lv_obj_set_style_bg_color(r, lv_color_hex(notif_card()), 0);
+        lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(r, lv_color_hex(notif_line()), 0);
+        lv_obj_set_style_border_width(r, 1, 0);
+        lv_obj_set_style_pad_left(r, 14, 0);
+        lv_obj_set_style_pad_right(r, 14, 0);
+        lv_obj_set_style_pad_top(r, 0, 0);
+        lv_obj_set_style_pad_bottom(r, 0, 0);
+        lv_obj_set_style_bg_color(r, lv_color_hex(notif_press()), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(r, lv_color_hex(notif_accent()), LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(r, 2, LV_STATE_PRESSED);
+        lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(r, notif_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        const char *app = it.app[0] ? it.app : "Notification";
+        lv_obj_t *al = lui_lbl(r, app, notif_accent(), &lv_font_montserrat_12, 0);
+        lv_obj_set_pos(al, 0, 8);
+        char tb[12] = "";
+        if (it.ts >= 1600000000UL) {
+            time_t now = time(nullptr);
+            long d = (long)now - (long)it.ts;
+            if (d < 0) d = 0;
+            if (d < 60) snprintf(tb, sizeof(tb), "now");
+            else if (d < 3600) snprintf(tb, sizeof(tb), "%ldm", d / 60);
+            else if (d < 86400) snprintf(tb, sizeof(tb), "%ldh", d / 3600);
+            else {
+                struct tm tmv; time_t tt = (time_t)it.ts;
+                localtime_r(&tt, &tmv);
+                snprintf(tb, sizeof(tb), "%02d/%02d", tmv.tm_mday, tmv.tm_mon + 1);
+            }
+        }
+        if (tb[0]) {
+            lv_obj_t *tl = lui_lbl(r, tb, LUI_GREY, &lv_font_montserrat_12, 0);
+            lv_obj_align(tl, LV_ALIGN_TOP_RIGHT, 0, 8);
+        }
+        lv_obj_t *ttl = lui_lbl(r, it.title[0] ? it.title : app, 0xFFFFFF,
+                                &lv_font_montserrat_16, LCD_WIDTH - 62);
+        lv_obj_set_pos(ttl, 0, 27);
+        lv_obj_set_style_text_align(ttl, LV_TEXT_ALIGN_LEFT, 0);
+        if (it.text[0]) {
+            lv_obj_t *tx = lui_lbl(r, it.text, 0xB8C4D4, &lv_font_montserrat_12,
+                                   LCD_WIDTH - 62);
+            lv_obj_set_pos(tx, 0, 50);
+            lv_obj_set_style_text_align(tx, LV_TEXT_ALIGN_LEFT, 0);
         }
     }
 }
 
-static void cf_goto(int i, bool animate) {
+static void notif_open() {
+    if (g_notif_open) return;
+    if (!wb_connected() && g_notif_n) g_notif_n = 0;
+    g_notif_dirty = true;
+    lv_obj_t *s = lv_obj_create(NULL);
+    g_notif_scr = s;
+    lv_obj_set_style_bg_color(s, lv_color_hex(notif_bg()), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *h1 = lui_lbl(s, "Notifications", 0xFFFFFF, &lv_font_montserrat_28, 0);
+    lv_obj_set_pos(h1, 22, 18);
+    lv_obj_t *h2 = lui_lbl(s, "tap one to clear", LUI_GREY, &lv_font_montserrat_12, 0);
+    lv_obj_set_pos(h2, 24, 54);
+    nav_pill(s, LV_SYMBOL_HOME "  Clock", LV_ALIGN_TOP_RIGHT, -14, 14, notif_clock_cb);
+
+    lv_obj_t *list = lv_obj_create(s);
+    g_notif_list = list;
+    lv_obj_add_flag(list, LV_OBJ_FLAG_USER_1);      // vertical drag = scroll
+    lv_obj_set_size(list, LCD_WIDTH - 16, LCD_HEIGHT - 92 - 74);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_pad_all(list, 8, 0);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_bg_color(list, lv_color_hex(notif_accent()), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(list, 120, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(list, 3, LV_PART_SCROLLBAR);
+
+    lv_obj_t *cb = lv_btn_create(s);
+    g_notif_clear = cb;
+    lv_obj_remove_style_all(cb);
+    lv_obj_set_size(cb, LCD_WIDTH - 32, 48);
+    lv_obj_align(cb, LV_ALIGN_BOTTOM_MID, 0, -14);
+    lv_obj_set_style_radius(cb, 24, 0);
+    lv_obj_set_style_bg_color(cb, lv_color_hex(notif_card()), 0);
+    lv_obj_set_style_bg_opa(cb, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(cb, lv_color_hex(notif_accent()), 0);
+    lv_obj_set_style_border_width(cb, 1, 0);
+    lv_obj_set_style_bg_color(cb, lv_color_hex(notif_press()), LV_STATE_PRESSED);
+    lv_obj_t *cl = lv_label_create(cb);
+    lv_label_set_text(cl, "Clear all");
+    lv_obj_set_style_text_color(cl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(cl, &lv_font_montserrat_18, 0);
+    lv_obj_center(cl);
+    lv_obj_add_event_cb(cb, notif_clear_cb, LV_EVENT_CLICKED, NULL);
+
+    g_notif_open = true;
+    lv_scr_load_anim(s, LV_SCR_LOAD_ANIM_FADE_ON, SCREEN_SWITCH_ANIM_MS, 0, false);
+    notif_refresh();
+}
+
+static void notif_service() {
+    if (g_notif_dirty && g_notif_open && g_notif_list) notif_refresh();
+}
+
+static void lui_crown(lv_obj_t *p, int x, int y) {
+    static const lv_point_t pts[] = { {0,13}, {1,4}, {6,9}, {11,0}, {16,9}, {21,4}, {22,13}, {0,13} };
+    lv_obj_t *l = lv_line_create(p);
+    lv_line_set_points(l, pts, 8);
+    lv_obj_set_pos(l, x, y);
+    lv_obj_set_style_line_color(l, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_line_width(l, 2, 0);
+    lv_obj_set_style_line_rounded(l, true, 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+}
+
+// ---- painted night art (mountains, moon, aurora) into a TRUE_COLOR canvas --
+static int lui_tri(int x, int per, int amp, int ph) {
+    int p = (x + ph) % (per * 2);
+    if (p < 0) p += per * 2;
+    int d = p < per ? p : per * 2 - p;
+    return (d * amp) / per;
+}
+static uint32_t lui_mix(uint32_t a, uint32_t b, int p) {
+    if (p <= 0) return a;
+    if (p >= 256) return b;
+    uint32_t r  = (((a >> 16) & 255) * (256 - p) + ((b >> 16) & 255) * p) >> 8;
+    uint32_t g  = (((a >> 8) & 255) * (256 - p) + ((b >> 8) & 255) * p) >> 8;
+    uint32_t bl = ((a & 255) * (256 - p) + (b & 255) * p) >> 8;
+    return (r << 16) | (g << 8) | bl;
+}
+// kind 0 grid header, 1 carousel bottom, 2 moon card, 3 purple card,
+// 4 green card, 5 plain card.
+static void lui_paint(lv_color_t *b, int w, int h, int kind) {
+    uint32_t top = 0x050C1C, bot = 0x0C1A34, far = 0x142A4C, near = 0x081326;
+    int mx = -99, my = 0, mr = 12;
+    bool aur = false, glow = false;
+    uint32_t acc = 0;
+    if (kind == 0) { top = 0x071630; bot = 0x0B2146; far = 0x1C427E; near = 0x0D2140; mx = 250; my = 70; }
+    else if (kind == 1) { top = 0x040A14; bot = 0x061024; far = 0x0E2A5C; near = 0x071226; glow = true; }
+    else if (kind == 2) { top = 0x060D20; bot = 0x102446; far = 0x16325C; near = 0x0A1730; mx = 138; my = 54; mr = 17; }
+    else if (kind == 3) { top = 0x160C30; bot = 0x321B5C; far = 0x241242; near = 0x120A24; aur = true; acc = 0xB06CFF; }
+    else if (kind == 4) { top = 0x04201C; bot = 0x0B3A2E; far = 0x0C3328; near = 0x051713; aur = true; acc = 0x3BE8A5; }
+    for (int y = 0; y < h; y++) {
+        int ty = (y * 256) / h;
+        for (int x = 0; x < w; x++) {
+            uint32_t c = lui_mix(top, bot, ty);
+            int y1, y2;
+            if (kind == 1) { y1 = h - 34 - lui_tri(x, 84, 40, 10) - lui_tri(x, 33, 11, 4); y2 = h - 14 - lui_tri(x, 110, 24, 60); }
+            else if (kind == 0 || kind == 5) { y1 = h - 22 - lui_tri(x, 78, 46, 15) - lui_tri(x, 29, 12, 6); y2 = h - 4 - lui_tri(x, 104, 24, 80); }
+            else { y1 = h - 78 - lui_tri(x, 60, 44, 20) - lui_tri(x, 27, 12, 8); y2 = h - 36 - lui_tri(x, 88, 26, 50); }
+            if (aur) {
+                int d1 = abs(y - (44 + (int)(22 * sinf(x * 0.05f + (kind == 3 ? 0.4f : 2.1f)))));
+                int d2 = abs(y - (96 + (int)(18 * sinf(x * 0.035f + (kind == 3 ? 2.8f : 0.9f)))));
+                if (d1 < 38 && y < y1 - 4) c = lui_mix(c, acc, (38 - d1) * 3);
+                if (d2 < 24 && y < y1 - 4) c = lui_mix(c, acc, (24 - d2) * 2);
+            }
+            if (glow) {
+                int d = abs(y - 32);
+                if (d < 34) c = lui_mix(c, 0x2F7BFF, (34 - d) * 4);
+            }
+            if (mx >= 0) {
+                int dx = x - mx, dy = y - my, d2 = dx * dx + dy * dy;
+                if (d2 <= mr * mr) c = 0xEFF6FF;
+                else if (d2 <= (mr + 12) * (mr + 12))
+                    c = lui_mix(c, 0x9CCBFF, 56 - ((int)sqrtf((float)d2) - mr) * 4);
+            } else if (kind != 1 && ((x * 37 + y * 91) % 197) == 0 && y < y1 - 6) {
+                c = 0xBFD9FF;
+            }
+            if (y >= y1) c = far;
+            if (y >= y2) c = near;
+            b[y * w + x] = lv_color_make((uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c);
+        }
+    }
+}
+
+static void lui_canvas_free(lv_event_t *e) {
+    void *b = lv_event_get_user_data(e);
+    if (b) heap_caps_free(b);
+}
+
+static lv_obj_t *lui_canvas(lv_obj_t *p, int x, int y, int w, int h, int kind) {
+    size_t n = (size_t)w * h * sizeof(lv_color_t);
+    lv_color_t *buf = (lv_color_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = (lv_color_t *)heap_caps_malloc(n, MALLOC_CAP_8BIT);
+    if (!buf) return nullptr;
+    lv_obj_t *c = lv_canvas_create(p);
+    lv_obj_set_pos(c, x, y);
+    lv_canvas_set_buffer(c, buf, w, h, LV_IMG_CF_TRUE_COLOR);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(c, lui_canvas_free, LV_EVENT_DELETE, buf);
+    lui_paint(buf, w, h, kind);
+    lv_obj_invalidate(c);
+    return c;
+}
+
+// ---- reworked screen headers ----------------------------------------------
+static void apps_header_grid(lv_obj_t *s) {
+    lui_canvas(s, 0, 0, LCD_WIDTH, 120, 0);
+    lui_crown(s, 24, 10);
+    lv_obj_t *t = lui_lbl(s, "LauncherOS", 0xFFFFFF, &lv_font_montserrat_28, 0);
+    lv_obj_set_pos(t, 22, 27);
+    lv_obj_t *sub = lui_lbl(s, "BIN Files", LUI_GREY, &lv_font_montserrat_12, 0);
+    lv_obj_set_pos(sub, 24, 66);
+
+    lv_obj_t *chip = lui_box(s, 0, 0, 92, 30, 0x0A1628, 255, 15, LUI_CYAN, 1);
+    lv_obj_align(chip, LV_ALIGN_TOP_RIGHT, -18, 30);
+    lv_obj_t *ic = lui_lbl(chip, LV_SYMBOL_DIRECTORY, LUI_CYAN, &lv_font_montserrat_16, 0);
+    lv_obj_align(ic, LV_ALIGN_LEFT_MID, 9, 0);
+    char b[24]; snprintf(b, sizeof(b), "%d BINs", g_app_count);
+    lv_obj_t *ct = lui_lbl(chip, b, 0xFFFFFF, &lv_font_montserrat_12, 0);
+    lv_obj_align(ct, LV_ALIGN_LEFT_MID, 30, 0);
+
+    lv_obj_t *gl = lui_box(s, 0, 0, 240, 3, 0x2F7BFF, 255, 2, 0, 0);
+    lv_obj_set_style_shadow_color(gl, lv_color_hex(0x2F7BFF), 0);
+    lv_obj_set_style_shadow_width(gl, 22, 0);
+    lv_obj_set_style_shadow_opa(gl, 160, 0);
+    lv_obj_align(gl, LV_ALIGN_BOTTOM_MID, 0, -8);
+}
+
+static void cf_hdr_face_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    goto_screen(SCREEN_FACE);
+}
+static void cf_hdr_settings_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    goto_screen(SCREEN_SETTINGS);
+}
+static lv_obj_t *cf_arrow_btn(lv_obj_t *s, const char *sym, lv_align_t al,
+                              int x, lv_event_cb_t cb) {
+    lv_obj_t *b = lui_box(s, 0, 0, 44, 44, 0x0C1526, 255, 22, LUI_CYAN, 1);
+    lv_obj_align(b, al, x, 10);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *l = lui_lbl(b, sym, 0xFFFFFF, &lv_font_montserrat_18, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    return b;
+}
+static void apps_header_carousel(lv_obj_t *s) {
+    cf_arrow_btn(s, LV_SYMBOL_LEFT, LV_ALIGN_TOP_LEFT, 14, cf_hdr_face_cb);
+    cf_arrow_btn(s, LV_SYMBOL_RIGHT, LV_ALIGN_TOP_RIGHT, -14, cf_hdr_settings_cb);
+    lui_crown(s, (LCD_WIDTH - 22) / 2, 8);
+    lv_obj_t *t = lui_lbl(s, "LauncherOS", 0xFFFFFF, &lv_font_montserrat_28, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 22);
+    lv_obj_t *sub = lui_lbl(s, "BIN LAUNCHER", LUI_GREY, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_letter_space(sub, 3, 0);
+    lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 62);
+    for (int k = 0; k < 2; k++) {
+        lv_obj_t *ln = lui_box(s, 0, 0, 16, 2, LUI_CYAN, 255, 1, 0, 0);
+        lv_obj_align(ln, LV_ALIGN_TOP_MID, k ? 76 : -76, 69);
+    }
+}
+
+static void lui_empty(lv_obj_t *parent) {
+    lv_obj_t *lbl = lui_lbl(parent, "No apps.\nDrop .bin files into /WATCH/bin/", 0x8A8A8A, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_size(lbl, 300, 80);
+    lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 110);
+}
+
+// ---- reworked GRID view ----------------------------------------------------
+static lv_obj_t *g_grid_tiles[MAX_APPS];
+static int       g_grid_n = 0;
+static int       g_grid_sel = 0;
+
+static void grid_restyle() {
+    for (int i = 0; i < g_grid_n; i++) {
+        lv_obj_t *t = g_grid_tiles[i];
+        if (!t) continue;
+        bool sel = (i == g_grid_sel);
+        bool fav = favs_contains(g_apps[i].name);
+        lv_obj_set_style_border_color(t, lv_color_hex(sel ? LUI_CYAN : (fav ? 0xFFB300 : LUI_LINE)), 0);
+        lv_obj_set_style_border_width(t, sel ? 2 : 1, 0);
+        lv_obj_set_style_bg_color(t, lv_color_hex(sel ? 0x122A44 : LUI_CARD), 0);
+        lv_obj_set_style_shadow_width(t, sel ? 18 : 0, 0);
+    }
+}
+
+static void grid_tile_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= g_app_count) return;
+    if (lv_event_get_code(e) == LV_EVENT_LONG_PRESSED) {
+        favs_toggle(g_apps[i].name);
+        grid_restyle();
+    } else if (i == g_grid_sel) {
+        show_launch_confirm(i);
+    } else {
+        g_grid_sel = i;
+        grid_restyle();
+    }
+}
+
+static void populate_apps_grid(lv_obj_t *parent) {
+    g_grid_n = 0;
+    if (!g_app_count) { lui_empty(parent); return; }
+    g_grid_sel = (g_recent_n && g_recent[0] >= 0 && g_recent[0] < g_app_count) ? g_recent[0] : 0;
+    for (int i = 0; i < g_app_count; i++) {
+        lv_obj_t *t = lv_obj_create(parent);
+        lv_obj_remove_style_all(t);
+        lv_obj_set_size(t, 118, 110);
+        lv_obj_set_style_radius(t, 16, 0);
+        lv_obj_set_style_bg_color(t, lv_color_hex(LUI_CARD), 0);
+        lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(t, lv_color_hex(LUI_LINE), 0);
+        lv_obj_set_style_border_width(t, 1, 0);
+        lv_obj_set_style_shadow_color(t, lv_color_hex(LUI_CYAN), 0);
+        lv_obj_set_style_shadow_opa(t, 140, 0);
+        lv_obj_set_style_shadow_width(t, 0, 0);
+        lv_obj_set_style_pad_all(t, 0, 0);
+        lv_obj_clear_flag(t, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(t, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_transform_zoom(t, 248, LV_STATE_PRESSED);
+
+        lv_obj_t *doc = lui_box(t, 0, 0, 34, 42, 0xFFFFFF, 255, 5, 0, 0);
+        lv_obj_align(doc, LV_ALIGN_TOP_MID, 0, 12);
+        lv_obj_t *db = lui_lbl(doc, ".bin", 0x0090B8, &lv_font_montserrat_12, 0);
+        lv_obj_center(db);
+
+        lv_obj_t *nm = lui_lbl(t, g_apps[i].name.c_str(), 0xFFFFFF, &lv_font_montserrat_12, 104);
+        lv_obj_align(nm, LV_ALIGN_BOTTOM_MID, 0, -12);
+
+        lv_obj_add_event_cb(t, grid_tile_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_add_event_cb(t, grid_tile_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i);
+        g_grid_tiles[g_grid_n++] = t;
+    }
+    grid_restyle();
+}
+
+// ---- reworked CAROUSEL view ------------------------------------------------
+static void cf_goto(int i, bool animate);
+
+static void cf_card_tap_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    int ci = (int)(intptr_t)lv_event_get_user_data(e);
+    if (ci < 0 || ci >= g_cf_count) return;
+    if (ci == g_cf_index) show_launch_confirm(g_cf_cards[ci].app_idx);
+    else cf_goto(ci, true);
+}
+
+static void cf_long_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    int ci = (int)(intptr_t)lv_event_get_user_data(e);
+    if (ci < 0 || ci >= g_cf_count) return;
+    favs_toggle(g_apps[g_cf_cards[ci].app_idx].name);
+}
+
+static void cf_place(lv_obj_t *o, int cx, int cy, int zoom, int ang, int opa) {
+    lv_obj_set_pos(o, cx - 95, cy - 115);
+    lv_obj_set_style_transform_zoom(o, zoom, 0);
+    lv_obj_set_style_transform_angle(o, ang, 0);
+    lv_obj_set_style_opa(o, (lv_opa_t)opa, 0);
+}
+
+static void cf_layout(bool animate) {
+    (void)animate;
     if (!g_cf_count) return;
-    while (i < 0)             i += g_cf_count;
-    while (i >= g_cf_count)  i -= g_cf_count;
+    for (int i = 0; i < g_cf_count; i++) {
+        WcCarCard &cc = g_cf_cards[i];
+        if (!cc.root) continue;
+        int d = i - g_cf_index;
+        while (d >  g_cf_count / 2) d -= g_cf_count;
+        while (d < -g_cf_count / 2) d += g_cf_count;
+        if (d >= -2 && d <= 2) {
+            int kind = d == 0 ? 2 : (d == -1 ? 3 : (d == 1 ? 4 : 5));
+            if (cc.kind != kind && cc.buf) {
+                lui_paint(cc.buf, 190, 230, kind);
+                if (cc.art) lv_obj_invalidate(cc.art);
+                cc.kind = kind;
+            }
+            bool centre = (d == 0);
+            lv_obj_set_style_border_color(cc.root, lv_color_hex(centre ? LUI_CYAN : 0x3B4E6E), 0);
+            lv_obj_set_style_border_width(cc.root, centre ? 2 : 1, 0);
+            lv_obj_set_style_shadow_width(cc.root, centre ? 22 : 0, 0);
+        }
+        if (d == 0)       cf_place(cc.root, 205, 240, 256, 0, 255);
+        else if (d == -1) cf_place(cc.root, 64, 247, 196, 80, 170);
+        else if (d == 1)  cf_place(cc.root, 346, 247, 196, -80, 170);
+        else if (d == -2) cf_place(cc.root, -22, 252, 140, 120, 70);
+        else if (d == 2)  cf_place(cc.root, 432, 252, 140, -120, 70);
+        else              cf_place(cc.root, d > 0 ? 800 : -800, 250, 120, 0, 0);
+        if (d == 0) lv_obj_move_foreground(cc.root);
+    }
+    if (g_cf_dots[0]) {
+        int act = g_cf_count > 1 ? (g_cf_index * 4) / g_cf_count : 0;
+        if (act > 3) act = 3;
+        for (int k = 0; k < 4; k++)
+            lv_obj_set_style_bg_color(g_cf_dots[k], lv_color_hex(k == act ? LUI_CYAN : 0x33496A), 0);
+    }
+}
+
+static void cf_goto(int i, bool animate) {
+    if (g_cf_count <= 0) return;
+    while (i < 0) i += g_cf_count;
+    while (i >= g_cf_count) i -= g_cf_count;
     if (i == g_cf_index) return;
     g_cf_index = i;
     cf_layout(animate);
@@ -8157,114 +8560,77 @@ static void populate_apps_coverflow(lv_obj_t *parent) {
     g_cf_count = 0;
     g_cf_index = 0;
     g_cf_root  = parent;
-
-    if (!g_app_count) {
-        lv_obj_t *lbl = lv_label_create(parent);
-        lv_label_set_text(lbl, "No apps.\nDrop .bin files into /WATCH/bin/");
-        lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0x8A8A8A), 0);
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
-        lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
-        return;
-    }
+    for (int k = 0; k < 4; k++) g_cf_dots[k] = nullptr;
+    if (!g_app_count) { lui_empty(parent); return; }
 
     for (int i = 0; i < g_app_count && i < COVERFLOW_MAX; i++) {
         lv_obj_t *card = lv_obj_create(parent);
         lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, 240, 320);
-        lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
-        lv_obj_set_style_bg_color(card, lv_color_hex(theme_fg()), 0);
+        lv_obj_set_size(card, 190, 230);
+        lv_obj_set_style_radius(card, 26, 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(0x0A1224), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(card, lv_color_hex(theme_accent()), 0);
+        lv_obj_set_style_border_color(card, lv_color_hex(LUI_CYAN), 0);
         lv_obj_set_style_border_width(card, 2, 0);
-        lv_obj_set_style_radius(card, 18, 0);
+        lv_obj_set_style_clip_corner(card, true, 0);
+        lv_obj_set_style_pad_all(card, 0, 0);
+        lv_obj_set_style_shadow_color(card, lv_color_hex(LUI_CYAN), 0);
+        lv_obj_set_style_shadow_opa(card, 150, 0);
+        lv_obj_set_style_shadow_width(card, 0, 0);
+        lv_obj_set_style_transform_pivot_x(card, 95, 0);
+        lv_obj_set_style_transform_pivot_y(card, 115, 0);
         lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-
-        // Big first-letter glyph
-        char gl[2] = { 0, 0 };
-        if (g_apps[i].name.length()) {
-            gl[0] = g_apps[i].name.charAt(0);
-            if (gl[0] >= 'a' && gl[0] <= 'z') gl[0] -= 32;
-        } else gl[0] = '?';
-        lv_obj_t *glyph = lv_label_create(card);
-        lv_label_set_text(glyph, gl);
-        lv_obj_set_style_text_color(glyph, lv_color_hex(theme_primary()), 0);
-        lv_obj_set_style_text_font(glyph, &lv_font_montserrat_48, 0);
-        lv_obj_align(glyph, LV_ALIGN_CENTER, 0, -30);
-
-        lv_obj_t *name = lv_label_create(card);
-        lv_label_set_text(name, g_apps[i].name.c_str());
-        lv_obj_set_style_text_color(name, lv_color_hex(theme_primary()), 0);
-        lv_obj_set_style_text_font(name, &lv_font_montserrat_20, 0);
-        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_width(name, 220);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -30);
-
         lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(card, cf_card_tap_cb, LV_EVENT_CLICKED,
-                            (void *)(intptr_t)i);
-        g_cf_cards[g_cf_count].root    = card;
+
+        size_t n = 190 * 230 * sizeof(lv_color_t);
+        lv_color_t *buf = (lv_color_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf) buf = (lv_color_t *)heap_caps_malloc(n, MALLOC_CAP_8BIT);
+        lv_obj_t *art = nullptr;
+        if (buf) {
+            art = lv_canvas_create(card);
+            lv_obj_set_pos(art, 0, 0);
+            lv_canvas_set_buffer(art, buf, 190, 230, LV_IMG_CF_TRUE_COLOR);
+            lv_obj_clear_flag(art, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(art, lui_canvas_free, LV_EVENT_DELETE, buf);
+            lui_paint(buf, 190, 230, 5);
+        }
+
+        // white document icon with cyan BIN badge
+        lv_obj_t *doc = lui_box(card, 0, 0, 54, 66, 0xFFFFFF, 255, 8, 0, 0);
+        lv_obj_align(doc, LV_ALIGN_TOP_MID, 0, 52);
+        lv_obj_t *fold = lui_box(doc, 0, 0, 18, 18, 0xD5E2F2, 255, 4, 0, 0);
+        lv_obj_align(fold, LV_ALIGN_TOP_RIGHT, 0, 0);
+        lv_obj_t *badge = lui_box(doc, 0, 0, 40, 18, LUI_CYAN, 255, 5, 0, 0);
+        lv_obj_align(badge, LV_ALIGN_BOTTOM_MID, 0, -8);
+        lv_obj_t *bl = lui_lbl(badge, "BIN", 0x04121F, &lv_font_montserrat_12, 0);
+        lv_obj_center(bl);
+
+        lv_obj_t *nm = lui_lbl(card, g_apps[i].name.c_str(), 0xFFFFFF, &lv_font_montserrat_18, 166);
+        lv_obj_align(nm, LV_ALIGN_TOP_MID, 0, 144);
+
+        char sb[24];
+        size_t sz = g_apps[i].size;
+        if (sz >= 1048576) snprintf(sb, sizeof(sb), "%.1f MB", sz / 1048576.0);
+        else               snprintf(sb, sizeof(sb), "%.1f KB", sz / 1024.0);
+        lv_obj_t *sl = lui_lbl(card, sb, 0xC7D2E2, &lv_font_montserrat_14, 0);
+        lv_obj_align(sl, LV_ALIGN_TOP_MID, 0, 172);
+
+        lv_obj_add_event_cb(card, cf_card_tap_cb, LV_EVENT_CLICKED, (void *)(intptr_t)g_cf_count);
+        lv_obj_add_event_cb(card, cf_long_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)g_cf_count);
+        g_cf_cards[g_cf_count].root = card;
+        g_cf_cards[g_cf_count].art = art;
+        g_cf_cards[g_cf_count].buf = buf;
         g_cf_cards[g_cf_count].app_idx = i;
+        g_cf_cards[g_cf_count].kind = 5;
         g_cf_count++;
     }
+
+    for (int k = 0; k < 4; k++) {
+        g_cf_dots[k] = lui_box(parent, 0, 0, 7, 7, 0x33496A, 255, 4, 0, 0);
+        lv_obj_align(g_cf_dots[k], LV_ALIGN_TOP_MID, k * 14 - 24, 368);
+    }
+    lui_canvas(parent, 0, LCD_HEIGHT - 100, LCD_WIDTH, 100, 1);
     cf_layout(false);
-}
-
-static void populate_apps_grid(lv_obj_t *parent) {
-    if (!g_app_count) {
-        lv_obj_t *lbl = lv_label_create(parent);
-        lv_label_set_text(lbl, "No apps.\nDrop .bin files into /WATCH/bin/");
-        lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0x8A8A8A), 0);
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
-        lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
-        return;
-    }
-    for (int i = 0; i < g_app_count; i++) {
-        bool isFav = favs_contains(g_apps[i].name);
-        lv_obj_t *tile = lv_obj_create(parent);
-        lv_obj_remove_style_all(tile);
-        lv_obj_set_size(tile, 108, 108);
-        lv_obj_set_style_bg_color(tile,
-            lv_color_hex(isFav ? theme_accent() : theme_fg()), 0);
-        lv_obj_set_style_bg_opa(tile, isFav ? LV_OPA_30 : LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(tile,
-            lv_color_hex(isFav ? theme_accent() : theme_primary()), 0);
-        lv_obj_set_style_border_width(tile, isFav ? 2 : 1, 0);
-        lv_obj_set_style_radius(tile, 14, 0);
-        lv_obj_set_style_pad_all(tile, 6, 0);
-        lv_obj_clear_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_style_transform_zoom(tile, 250, LV_STATE_PRESSED);
-
-        char gl[2] = { 0, 0 };
-        if (g_apps[i].name.length()) {
-            gl[0] = g_apps[i].name.charAt(0);
-            if (gl[0] >= 'a' && gl[0] <= 'z') gl[0] -= 32;
-        } else gl[0] = '?';
-        lv_obj_t *glyph = lv_label_create(tile);
-        lv_label_set_text(glyph, gl);
-        lv_obj_set_style_text_color(glyph,
-            lv_color_hex(isFav ? theme_accent() : theme_primary()), 0);
-        lv_obj_set_style_text_font(glyph, &lv_font_montserrat_28, 0);
-        lv_obj_align(glyph, LV_ALIGN_TOP_MID, 0, 6);
-
-        lv_obj_t *name = lv_label_create(tile);
-        lv_label_set_text(name, g_apps[i].name.c_str());
-        lv_obj_set_style_text_color(name,
-            lv_color_hex(isFav ? theme_accent() : 0xFFFFFF), 0);
-        lv_obj_set_style_text_font(name, &lv_font_montserrat_12, 0);
-        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_width(name, 96);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -4);
-
-        lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(tile, list_event_cb, LV_EVENT_CLICKED,
-                            (void *)(intptr_t)i);
-        lv_obj_add_event_cb(tile, list_event_cb, LV_EVENT_LONG_PRESSED,
-                            (void *)(intptr_t)i);
-    }
 }
 
 // ============================================================================
@@ -8440,23 +8806,18 @@ static void dev_back_cb(lv_event_t *) {
 
 static void show_developer_info() {
     g_dev_screen = lv_obj_create(NULL);
-    lv_obj_set_style_bg_color(g_dev_screen, lv_color_hex(theme_bg()), 0);
+    lv_obj_set_style_bg_color(g_dev_screen, lv_color_hex(0x050A16), 0);
     lv_obj_set_style_bg_opa(g_dev_screen, LV_OPA_COVER, 0);
     lv_obj_clear_flag(g_dev_screen, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *back = lv_label_create(g_dev_screen);
-    lv_label_set_text(back, LV_SYMBOL_LEFT "  Settings");
-    lv_obj_set_style_text_color(back, lv_color_hex(theme_primary()), 0);
-    lv_obj_set_style_text_font(back, &lv_font_montserrat_18, 0);
-    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 20, 22);
-    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(back, dev_back_cb, LV_EVENT_CLICKED, NULL);
+    nav_pill(g_dev_screen, LV_SYMBOL_LEFT "  Settings", LV_ALIGN_TOP_LEFT, 14, 14, dev_back_cb);
+    nav_pill(g_dev_screen, LV_SYMBOL_HOME "  Clock", LV_ALIGN_TOP_RIGHT, -14, 14, settings_clock_cb);
 
     lv_obj_t *title = lv_label_create(g_dev_screen);
     lv_label_set_text(title, "Developer");
     lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 60);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 62);
 
     // v1.7: opening this screen is the on-demand trigger for the measured
     // per-mode drain table, so it can be pulled without waiting for the
@@ -8541,23 +8902,18 @@ static void wp_picker_back_cb(lv_event_t *) {
 
 static void show_wallpaper_picker() {
     g_wp_picker_screen = lv_obj_create(NULL);
-    lv_obj_set_style_bg_color(g_wp_picker_screen, lv_color_hex(theme_bg()), 0);
+    lv_obj_set_style_bg_color(g_wp_picker_screen, lv_color_hex(0x050A16), 0);
     lv_obj_set_style_bg_opa(g_wp_picker_screen, LV_OPA_COVER, 0);
     lv_obj_clear_flag(g_wp_picker_screen, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *back = lv_label_create(g_wp_picker_screen);
-    lv_label_set_text(back, LV_SYMBOL_LEFT "  Settings");
-    lv_obj_set_style_text_color(back, lv_color_hex(theme_primary()), 0);
-    lv_obj_set_style_text_font(back, &lv_font_montserrat_18, 0);
-    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 20, 22);
-    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(back, wp_picker_back_cb, LV_EVENT_CLICKED, NULL);
+    nav_pill(g_wp_picker_screen, LV_SYMBOL_LEFT "  Settings", LV_ALIGN_TOP_LEFT, 14, 14, wp_picker_back_cb);
+    nav_pill(g_wp_picker_screen, LV_SYMBOL_HOME "  Clock", LV_ALIGN_TOP_RIGHT, -14, 14, settings_clock_cb);
 
     lv_obj_t *title = lv_label_create(g_wp_picker_screen);
     lv_label_set_text(title, "Wallpaper");
     lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 60);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 62);
 
     settings_wp_grid = lv_obj_create(g_wp_picker_screen);
     lv_obj_set_size(settings_wp_grid, LCD_WIDTH - 30, LCD_HEIGHT - 120);
@@ -8606,6 +8962,10 @@ static void cards_on_brightness_cb(lv_event_t *e) {
     int v = lv_slider_get_value(lv_event_get_target(e));
     if (v < 20)  v = 20;
     if (v > 255) v = 255;
+    if (g_set_bright_lbl) {
+        char pb[8]; snprintf(pb, sizeof(pb), "%d%%", (v * 100 + 127) / 255);
+        lv_label_set_text(g_set_bright_lbl, pb);
+    }
     static_cast<Arduino_CO5300 *>(gfx)->setBrightness((uint8_t)v);
     g_cur_brightness    = (uint8_t)v;
     g_brightness_target = (uint8_t)v;
@@ -8728,16 +9088,610 @@ static void cards_open_wifi_cb(lv_event_t *) {
     wifi_screen_open(SCREEN_SETTINGS);
 }
 
+// ---- Xander-only theme table (v1.1.5) --------------------------------------
+// These three looks colour ONLY the Xander screens.  The launcher keeps its
+// own kThemes row unchanged.  Theme 1 matches Image 2 (cool), theme 2 matches
+// Image 1 (gold / Xander Watchorn); theme 0 stays the OG Ink & Brass look.
+struct XanderPal {
+    const char *name;
+    uint32_t bg, ink, accent, oxblood, parchment, smoke, moss, dim, off, cool;
+    uint32_t bg2, blue, purple, warm;
+};
+static const XanderPal kXPals[3] = {
+    { "Ink & Brass (OG)", 0x0B0A0C, 0x0B0A0C, 0xFFC24B, 0x8E2A38,
+      0xFFFFFF, 0xB39A72, 0x9CCB8C, 0x24201A, 0x1B5E8A, 0x00B4FF,
+      0x0B0A0C, 0x00B4FF, 0x8E2A38, 0xB39A72 },
+    { "Moonlit Blue (Image 2)", 0x05070D, 0x0A101C, 0xFFD27A, 0xFF5C7A,
+      0xFFFFFF, 0x8FA3BF, 0x3BE8A5, 0x1C2638, 0x52637D, 0x22D3FF,
+      0x160E2C, 0x3B82F6, 0x8B5CF6, 0xFFB45A },
+    { "Watchorn Gold (Image 1)", 0x050403, 0x0B0805, 0xFFC94A, 0xC0392B,
+      0xFFFFFF, 0xB89B62, 0xFFD98A, 0x2A1D0C, 0x6B5528, 0xFFC94A,
+      0x140D05, 0xFFC94A, 0x9A6B22, 0xFFE08A },
+};
+static int g_x_theme = 0;
+#define XPAL_FIELD(f) (kXPals[(g_x_theme >= 0 && g_x_theme < 3) ? g_x_theme : 0].f)
+static inline uint32_t x_bg()        { return XPAL_FIELD(bg); }
+static inline uint32_t x_ink()       { return XPAL_FIELD(ink); }
+static inline uint32_t x_accent()    { return XPAL_FIELD(accent); }
+static inline uint32_t x_oxblood()   { return XPAL_FIELD(oxblood); }
+static inline uint32_t x_parchment() { return XPAL_FIELD(parchment); }
+static inline uint32_t x_smoke()     { return XPAL_FIELD(smoke); }
+static inline uint32_t x_moss()      { return XPAL_FIELD(moss); }
+static inline uint32_t x_dim()       { return XPAL_FIELD(dim); }
+static inline uint32_t x_off()       { return XPAL_FIELD(off); }
+static inline uint32_t x_cool()      { return XPAL_FIELD(cool); }
+static inline uint32_t x_bg2()       { return XPAL_FIELD(bg2); }
+static inline uint32_t x_blue()      { return XPAL_FIELD(blue); }
+static inline uint32_t x_purple()    { return XPAL_FIELD(purple); }
+static inline uint32_t x_warm()      { return XPAL_FIELD(warm); }
+static inline bool     x_og()        { return g_x_theme == 0; }
+static inline bool     x_ext()       { return g_x_theme > 0; }
+static inline bool     x_coolT()     { return g_x_theme == 1; }
+static inline bool     x_goldT()     { return g_x_theme == 2; }
+
+// ---- vector primitives, icons and painted hero art for the image themes ---
+static bool x_back();
+static void x_goto_top(int top);
+static uint32_t x_mixc(uint32_t a, uint32_t b, int p) {
+    if (p <= 0) return a;
+    if (p >= 256) return b;
+    return ((((a >> 16) & 255) * (256 - p) + ((b >> 16) & 255) * p) >> 8) << 16 |
+           ((((a >> 8) & 255) * (256 - p) + ((b >> 8) & 255) * p) >> 8) << 8 |
+           (((a & 255) * (256 - p) + (b & 255) * p) >> 8);
+}
+static inline void xt_px(lv_color_t *b, int w, int h, int x, int y, uint32_t c) {
+    if (x >= 0 && x < w && y >= 0 && y < h)
+        b[y * w + x] = lv_color_make((uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c);
+}
+static void xt_fill(lv_color_t *b, int w, int h, uint32_t c) {
+    lv_color_t v = lv_color_make((uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c);
+    for (int i = 0; i < w * h; i++) b[i] = v;
+}
+static void xt_line(lv_color_t *b, int w, int h, int x0, int y0, int x1, int y1, uint32_t c) {
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    for (;;) {
+        xt_px(b, w, h, x0, y0, c);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+static void xt_circle(lv_color_t *b, int w, int h, int cx, int cy, int r, uint32_t c) {
+    int x = r, y = 0, e = 1 - r;
+    while (x >= y) {
+        xt_px(b,w,h,cx+x,cy+y,c); xt_px(b,w,h,cx+y,cy+x,c);
+        xt_px(b,w,h,cx-y,cy+x,c); xt_px(b,w,h,cx-x,cy+y,c);
+        xt_px(b,w,h,cx-x,cy-y,c); xt_px(b,w,h,cx-y,cy-x,c);
+        xt_px(b,w,h,cx+y,cy-x,c); xt_px(b,w,h,cx+x,cy-y,c);
+        y++;
+        if (e < 0) e += 2 * y + 1; else { x--; e += 2 * (y - x) + 1; }
+    }
+}
+static void xt_disc(lv_color_t *b, int w, int h, int cx, int cy, int r, uint32_t c) {
+    for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++)
+        if (x * x + y * y <= r * r) xt_px(b, w, h, cx + x, cy + y, c);
+}
+static void xt_ellipse(lv_color_t *b, int w, int h, int cx, int cy, int rx, int ry, uint32_t c) {
+    int px = cx + rx, py = cy;
+    for (int i = 1; i <= 40; i++) {
+        float a = (float)i * 0.1570796f;
+        int nx = cx + (int)(cosf(a) * rx), ny = cy + (int)(sinf(a) * ry);
+        xt_line(b, w, h, px, py, nx, ny, c);
+        px = nx; py = ny;
+    }
+}
+static lv_obj_t *xt_canvas(lv_obj_t *p, int x, int y, int w, int h, lv_color_t **out) {
+    size_t n = (size_t)w * h * sizeof(lv_color_t);
+    lv_color_t *buf = (lv_color_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = (lv_color_t *)heap_caps_malloc(n, MALLOC_CAP_8BIT);
+    if (!buf) return nullptr;
+    lv_obj_t *c = lv_canvas_create(p);
+    lv_obj_set_pos(c, x, y);
+    lv_canvas_set_buffer(c, buf, w, h, LV_IMG_CF_TRUE_COLOR);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(c, lui_canvas_free, LV_EVENT_DELETE, buf);
+    *out = buf;
+    return c;
+}
+
+static void xt_icon_paint(lv_color_t *b, int w, int h, int k, uint32_t c, uint32_t bg) {
+    int cx = w / 2, cy = h / 2;
+    switch (k) {
+    case 0: // gamepad
+        xt_line(b,w,h,5,10,9,8,c); xt_line(b,w,h,9,8,15,8,c); xt_line(b,w,h,15,8,19,10,c);
+        xt_line(b,w,h,19,10,19,14,c); xt_line(b,w,h,19,14,17,16,c); xt_line(b,w,h,17,16,15,14,c);
+        xt_line(b,w,h,15,14,9,14,c); xt_line(b,w,h,9,14,7,16,c); xt_line(b,w,h,7,16,5,14,c);
+        xt_line(b,w,h,5,14,5,10,c); xt_line(b,w,h,7,11,11,11,c); xt_line(b,w,h,9,9,9,13,c);
+        xt_disc(b,w,h,15,11,1,c); xt_disc(b,w,h,17,13,1,c); break;
+    case 1: // sigma
+        xt_line(b,w,h,6,5,18,5,c); xt_line(b,w,h,18,5,11,11,c);
+        xt_line(b,w,h,11,11,18,19,c); xt_line(b,w,h,18,19,6,19,c); break;
+    case 2: // flask
+        xt_line(b,w,h,9,4,15,4,c); xt_line(b,w,h,10,4,10,10,c); xt_line(b,w,h,14,4,14,10,c);
+        xt_line(b,w,h,10,10,5,19,c); xt_line(b,w,h,5,19,19,19,c); xt_line(b,w,h,19,19,14,10,c);
+        xt_line(b,w,h,8,15,16,15,c); break;
+    case 3: // atom
+        xt_ellipse(b,w,h,cx,cy,9,4,c); xt_ellipse(b,w,h,cx,cy,4,9,c); xt_disc(b,w,h,cx,cy,1,c); break;
+    case 4: // gear
+        xt_circle(b,w,h,cx,cy,6,c); xt_circle(b,w,h,cx,cy,2,c);
+        for (int i = 0; i < 8; i++) { float a = (float)i * 0.785398f;
+            xt_line(b,w,h,cx+(int)(cosf(a)*6),cy+(int)(sinf(a)*6),
+                          cx+(int)(cosf(a)*10),cy+(int)(sinf(a)*10),c); }
+        break;
+    case 5: // code < >
+        xt_line(b,w,h,9,7,5,12,c); xt_line(b,w,h,5,12,9,17,c);
+        xt_line(b,w,h,15,7,19,12,c); xt_line(b,w,h,19,12,15,17,c);
+        xt_line(b,w,h,13,6,11,18,c); break;
+    case 6: // key
+        xt_circle(b,w,h,cx-4,cy,4,c); xt_line(b,w,h,cx,cy,cx+9,cy,c);
+        xt_line(b,w,h,cx+6,cy,cx+6,cy+4,c); xt_line(b,w,h,cx+9,cy,cx+9,cy+4,c); break;
+    case 7: // patterns
+        xt_disc(b,w,h,7,7,2,c); xt_disc(b,w,h,17,7,2,c);
+        xt_disc(b,w,h,7,17,2,c); xt_disc(b,w,h,17,17,2,c); break;
+    case 8: // open book
+        xt_line(b,w,h,3,7,11,9,c); xt_line(b,w,h,11,9,21,7,c); xt_line(b,w,h,3,7,3,18,c);
+        xt_line(b,w,h,3,18,11,20,c); xt_line(b,w,h,21,7,21,18,c); xt_line(b,w,h,21,18,11,20,c);
+        xt_line(b,w,h,11,9,11,20,c); break;
+    case 9: // mic
+        xt_ellipse(b,w,h,cx,8,3,5,c); xt_line(b,w,h,cx,15,cx,19,c);
+        xt_line(b,w,h,cx-5,19,cx+5,19,c); xt_line(b,w,h,cx-5,12,cx-5,16,c);
+        xt_line(b,w,h,cx+5,12,cx+5,16,c); break;
+    case 10: // sparkles
+        xt_line(b,w,h,cx,4,cx,18,c); xt_line(b,w,h,5,cx,19,cx,c);
+        xt_line(b,w,h,cx-4,cy-4,cx+4,cy+4,c); xt_line(b,w,h,cx+4,cy-4,cx-4,cy+4,c); break;
+    case 11: // layers
+        xt_line(b,w,h,cx,4,4,9,c); xt_line(b,w,h,cx,4,20,9,c);
+        xt_line(b,w,h,4,9,cx,14,c); xt_line(b,w,h,20,9,cx,14,c);
+        xt_line(b,w,h,4,15,cx,20,c); xt_line(b,w,h,20,15,cx,20,c); break;
+    case 12: // bars
+        xt_line(b,w,h,6,18,6,12,c); xt_line(b,w,h,10,18,10,8,c);
+        xt_line(b,w,h,14,18,14,11,c); xt_line(b,w,h,18,18,18,5,c);
+        xt_line(b,w,h,4,20,20,20,c); break;
+    case 13: // grid more
+        xt_line(b,w,h,6,6,10,6,c); xt_line(b,w,h,6,6,6,10,c);
+        xt_line(b,w,h,14,6,18,6,c); xt_line(b,w,h,18,6,18,10,c);
+        xt_line(b,w,h,6,14,6,18,c); xt_line(b,w,h,6,18,10,18,c);
+        xt_line(b,w,h,14,18,18,18,c); xt_line(b,w,h,18,14,18,18,c); break;
+    case 14: // crescent
+        xt_disc(b,w,h,cx,cy,9,c); xt_disc(b,w,h,cx+4,cy-2,9,bg); break;
+    case 15: // X monogram
+        xt_line(b,w,h,5,5,19,19,c); xt_line(b,w,h,19,5,5,19,c); break;
+    case 16: // crown
+        xt_line(b,w,h,5,17,5,10,c); xt_line(b,w,h,5,10,9,14,c); xt_line(b,w,h,9,14,12,7,c);
+        xt_line(b,w,h,12,7,15,14,c); xt_line(b,w,h,15,14,19,10,c); xt_line(b,w,h,19,10,19,17,c);
+        xt_line(b,w,h,5,17,19,17,c); break;
+    case 17: // DNA
+        for (int y = 4; y <= 19; y++) {
+            int o = (int)(5 * sinf((float)(y - 4) * 0.6f));
+            xt_px(b,w,h,cx + o, y, c); xt_px(b,w,h,cx - o, y, c);
+        }
+        xt_line(b,w,h,cx-4,7,cx+4,7,c); xt_line(b,w,h,cx-5,11,cx+5,11,c);
+        xt_line(b,w,h,cx-4,15,cx+4,15,c); break;
+    case 18: // terminal >_
+        xt_line(b,w,h,7,7,15,12,c); xt_line(b,w,h,15,12,7,17,c);
+        xt_line(b,w,h,12,18,19,18,c); break;
+    default: break;
+    }
+}
+static lv_obj_t *xt_icon(lv_obj_t *p, int x, int y, int kind, uint32_t col, uint32_t bg) {
+    lv_color_t *b = nullptr;
+    lv_obj_t *c = xt_canvas(p, x, y, 24, 24, &b);
+    if (!c) return nullptr;
+    xt_fill(b, 24, 24, bg);
+    xt_icon_paint(b, 24, 24, kind, col, bg);
+    lv_obj_invalidate(c);
+    return c;
+}
+
+static void xt_art_paint(lv_color_t *b, int w, int h, int kind, uint32_t col) {
+    uint32_t bg = x_ink();
+    uint32_t dim = x_mixc(bg, col, 70);
+    xt_fill(b, w, h, x_mixc(bg, col, 22));
+    int cx = w / 2, cy = h / 2;
+    switch (kind) {
+    case 0: // cube
+        xt_line(b,w,h,20,10,44,10,col); xt_line(b,w,h,44,10,52,16,col); xt_line(b,w,h,52,16,52,26,col);
+        xt_line(b,w,h,52,26,44,32,col); xt_line(b,w,h,44,32,20,32,col); xt_line(b,w,h,20,32,12,26,col);
+        xt_line(b,w,h,12,26,12,16,col); xt_line(b,w,h,12,16,20,10,col);
+        xt_line(b,w,h,20,10,28,16,col); xt_line(b,w,h,28,16,52,16,col); xt_line(b,w,h,28,16,28,26,col);
+        xt_line(b,w,h,28,26,12,26,col); xt_line(b,w,h,28,26,44,32,col); break;
+    case 1: // curve on grid
+        xt_line(b,w,h,10,30,54,30,dim); xt_line(b,w,h,10,30,10,8,dim);
+        xt_line(b,w,h,22,8,22,30,dim); xt_line(b,w,h,34,8,34,30,dim); xt_line(b,w,h,46,8,46,30,dim);
+        for (int x = 12; x < 54; x++) { int y = 26 - (int)(10 * sinf((float)(x - 12) * 0.16f)) - (x - 12) / 4;
+            xt_px(b,w,h,x,y,col); xt_px(b,w,h,x,y+1,col); }
+        break;
+    case 2: // molecule
+        { const int px[6] = {16,32,46,42,26,12}, py[6] = {12,8,16,28,32,24};
+          for (int i = 0; i < 6; i++) { int j = (i + 1) % 6; xt_line(b,w,h,px[i],py[i],px[j],py[j],col);
+            xt_circle(b,w,h,px[i],py[i],4,col); }
+          xt_circle(b,w,h,29,20,3,col); } break;
+    case 3: // galaxy spiral
+        xt_ellipse(b,w,h,cx,cy,24,8,col); xt_ellipse(b,w,h,cx,cy,16,5,col);
+        xt_ellipse(b,w,h,cx,cy,8,3,col); xt_disc(b,w,h,cx,cy,2,col); break;
+    case 4: // gear
+        xt_circle(b,w,h,cx,cy,13,col); xt_circle(b,w,h,cx,cy,6,col);
+        for (int i = 0; i < 10; i++) { float a = (float)i * 0.628318f;
+            xt_line(b,w,h,cx+(int)(cosf(a)*13),cy+(int)(sinf(a)*13),
+                          cx+(int)(cosf(a)*18),cy+(int)(sinf(a)*18),col); }
+        break;
+    default: break;
+    }
+}
+static lv_obj_t *xt_art(lv_obj_t *p, int x, int y, int kind, uint32_t col) {
+    lv_color_t *b = nullptr;
+    lv_obj_t *c = xt_canvas(p, x, y, 64, 38, &b);
+    if (!c) return nullptr;
+    xt_art_paint(b, 64, 38, kind, col);
+    lv_obj_invalidate(c);
+    return c;
+}
+
+static void xt_hero_paint(lv_color_t *b, int w, int h, int kind) {
+    if (kind == 1 || kind == 2) {
+        uint32_t top = kind == 1 ? 0x05060F : 0x130A24;
+        uint32_t bot = kind == 1 ? 0x2A1A50 : 0x4A2436;
+        for (int y = 0; y < h; y++) {
+            int ty = y * 256 / h;
+            uint32_t base = x_mixc(top, bot, ty);
+            for (int x = 0; x < w; x++) {
+                uint32_t c = base;
+                if (((x * 37 + y * 91) % 211) == 0 && y < h - 28) c = 0xBFD4FF;
+                if (kind == 1) {
+                    int dx = x - 338, dy = y - 38, d2 = dx * dx + dy * dy;
+                    if (d2 <= 19 * 19) c = 0xE8F1FF;
+                    else if (d2 <= 32 * 32) { int g = 100 - (int)sqrtf((float)d2) * 2; if (g > 0) c = x_mixc(c, 0x7FA8FF, g); }
+                } else {
+                    int dx = x - 332, dy = y - (h - 46), d2 = dx * dx + dy * dy;
+                    if (d2 <= 34 * 34) { int g = 120 - (int)sqrtf((float)d2) * 2; if (g > 0) c = x_mixc(c, 0xFF9B52, g); }
+                    if (d2 <= 16 * 16) c = 0xFFD08A;
+                }
+                int y1, y2;
+                if (kind == 1) {
+                    y1 = h - 34 - lui_tri(x, 88, 44, 12) - lui_tri(x, 31, 12, 4);
+                    y2 = h - 16 - lui_tri(x, 120, 28, 70) - lui_tri(x, 43, 11, 20);
+                } else {
+                    y1 = h - 44 - lui_tri(x, 82, 42, 22) - lui_tri(x, 29, 12, 8);
+                    y2 = h - 20 - lui_tri(x, 112, 26, 55) - lui_tri(x, 39, 10, 17);
+                }
+                if (y >= y1) c = kind == 1 ? 0x2A2058 : 0x321C44;
+                if (y >= y2) c = kind == 1 ? 0x100E24 : 0x160C20;
+                xt_px(b, w, h, x, y, c);
+            }
+        }
+        return;
+    }
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint32_t c = x_mixc(0x050302, 0x1A1006, y * 160 / h);
+            if (kind == 3) {
+                int dx = x - 205, dy = y - 40, d2 = dx * dx + dy * dy;
+                if (d2 <= 30 * 30) {
+                    c = x_mixc(0xE89B22, 0xFFE7A0, 128 + dy * 120 / 30);
+                    if (((x * 13 + y * 7) % 37) == 0) c = 0xD8921E;
+                } else if (d2 <= 52 * 52) {
+                    int g = 100 - (int)sqrtf((float)d2) * 2;
+                    if (g > 0) c = x_mixc(c, 0xFFB21C, g);
+                }
+                if ((y == 24 + (int)(4 * sinf(x * 0.04f)) || y == 52 + (int)(3 * sinf(x * 0.05f + 1.2f))) && (x < 170 || x > 240))
+                    c = x_mixc(c, 0x8A5A16, 120);
+                int fx = x - 205;
+                bool cloak = (y > 44 && y < h - 4 && abs(fx) < (int)((y - 42) * 0.55f) && (y < 70 || fx < 18));
+                bool head = (dx * dx + (y - 46) * (y - 46) <= 25);
+                if (cloak || head) c = 0x050302;
+                if (y > h - 10 - lui_tri(x, 60, 8, 10)) c = 0x080502;
+            } else {
+                if (x < 112 || x > 298) {
+                    int sy = (y / 22) % 2;
+                    if ((y % 22) == 0) c = 0x2A1C0A;
+                    else {
+                        int bx = (x < 112 ? x : x - 298) / 11;
+                        c = (((bx * 7 + sy * 3) % 5) == 0) ? 0x1A1106 : 0x0B0703;
+                    }
+                }
+                int dx = x - 205, dy = y - 42, d2 = dx * dx + dy * dy;
+                if (d2 < 60 * 60 && x >= 112 && x <= 298) {
+                    int g = 110 - (int)sqrtf((float)d2) * 2;
+                    if (g > 0) c = x_mixc(c, 0xFFA51E, g);
+                }
+                if (y >= 48 && y <= 70) {
+                    int t = y - 48, lx0 = 161 - t / 4, lx1 = 203 - t / 6;
+                    int rx0 = 207 + t / 6, rx1 = 249 + t / 4;
+                    if ((x >= lx0 && x <= lx1) || (x >= rx0 && x <= rx1)) {
+                        c = (x == lx1 || x == rx0) ? 0xFFF0B8 : x_mixc(0xFFD060, 0xFFF5CE, t * 8);
+                        if (y == 55 || y == 58 || y == 61) c = x_mixc(c, 0x8A5A16, 120);
+                    }
+                }
+                if (y >= 71 && y <= 74 && x >= 157 && x <= 253) c = 0x5A3A10;
+            }
+            xt_px(b, w, h, x, y, c);
+        }
+    }
+}
+static lv_obj_t *xt_hero(lv_obj_t *p, int x, int y, int w, int h, int kind) {
+    lv_color_t *b = nullptr;
+    lv_obj_t *c = xt_canvas(p, x, y, w, h, &b);
+    if (!c) return nullptr;
+    xt_hero_paint(b, w, h, kind);
+    lv_obj_invalidate(c);
+    return c;
+}
+
+static lv_obj_t *xt_row(lv_obj_t *p, const char *txt, uint32_t border,
+                        int icon, int art, uint32_t iconCol, uint32_t chevCol,
+                        bool active, bool glow, bool gold,
+                        lv_event_cb_t cb, intptr_t ud) {
+    lv_obj_t *b = lv_btn_create(p);
+    lv_obj_remove_style_all(b);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_width(b, LV_PCT(100));
+    lv_obj_set_height(b, gold ? 46 : 50);
+    lv_obj_set_style_bg_color(b, lv_color_hex(x_ink()), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(b, gold ? 14 : 18, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(border), 0);
+    lv_obj_set_style_border_width(b, active ? 2 : 1, 0);
+    if (glow) {
+        lv_obj_set_style_shadow_color(b, lv_color_hex(border), 0);
+        lv_obj_set_style_shadow_width(b, 12, 0);
+        lv_obj_set_style_shadow_opa(b, 120, 0);
+    }
+    lv_obj_set_style_bg_opa(b, LV_OPA_60, LV_STATE_PRESSED);
+    if (icon >= 0) xt_icon(b, 9, gold ? 11 : 13, icon, iconCol, x_ink());
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(l, art >= 0 ? 222 : (icon >= 0 ? LCD_WIDTH - 112 : LCD_WIDTH - 118));
+    lv_obj_set_style_text_color(l, lv_color_hex(x_parchment()), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_18, 0);
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, icon >= 0 ? 38 : 14, 0);
+    if (art >= 0) xt_art(b, 270, 6, art, iconCol);
+    lv_obj_t *ch = lv_label_create(b);
+    lv_label_set_text(ch, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_color(ch, lv_color_hex(chevCol), 0);
+    lv_obj_set_style_text_font(ch, &lv_font_montserrat_14, 0);
+    lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -10, 0);
+    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)ud);
+    return b;
+}
+
+static lv_obj_t *xt_chip(lv_obj_t *p, const char *txt, int w, uint32_t bd,
+                         lv_event_cb_t cb, intptr_t ud) {
+    lv_obj_t *b = lv_btn_create(p);
+    lv_obj_remove_style_all(b);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(b, w, 30);
+    lv_obj_set_style_bg_color(b, lv_color_hex(x_ink()), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(b, 15, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(bd), 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(x_parchment()), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+    lv_obj_center(l);
+    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)ud);
+    return b;
+}
+static lv_obj_t *xt_tile(lv_obj_t *p, const char *txt, int icon, uint32_t bd,
+                         uint32_t iconCol, lv_event_cb_t cb, intptr_t ud) {
+    lv_obj_t *b = lv_btn_create(p);
+    lv_obj_remove_style_all(b);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(b, 86, 70);
+    lv_obj_set_style_bg_color(b, lv_color_hex(x_ink()), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(b, 14, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(bd), 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    xt_icon(b, 31, 8, icon, iconCol, x_ink());
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(x_parchment()), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+    lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -8);
+    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)ud);
+    return b;
+}
+static void xt_bars(lv_obj_t *p, int cx, int cy, uint32_t col, bool big) {
+    static const uint8_t hb[5] = { 8, 16, 22, 12, 6 };
+    static const uint8_t hp[7] = { 10, 18, 28, 16, 24, 12, 8 };
+    int n = big ? 7 : 5, gap = big ? 5 : 4, bw = 3;
+    int total = n * bw + (n - 1) * gap, x = cx - total / 2;
+    for (int i = 0; i < n; i++) {
+        int bh = big ? hp[i] : hb[i];
+        lv_obj_t *b = lv_obj_create(p);
+        lv_obj_remove_style_all(b);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(b, bw, bh);
+        lv_obj_set_pos(b, x + i * (bw + gap), cy - bh / 2);
+        lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(b, 1, 0);
+    }
+}
+static void xt_crescent(lv_obj_t *p, int x, int y, int d, uint32_t col) {
+    lv_obj_t *o = lv_obj_create(p);
+    lv_obj_remove_style_all(o);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, d, d);
+    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(col), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_shadow_color(o, lv_color_hex(col), 0);
+    lv_obj_set_style_shadow_width(o, 10, 0);
+    lv_obj_set_style_shadow_opa(o, 100, 0);
+    lv_obj_t *i = lv_obj_create(p);
+    lv_obj_remove_style_all(i);
+    lv_obj_clear_flag(i, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(i, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(i, x + d * 35 / 100, y - d * 8 / 100);
+    lv_obj_set_size(i, d - 2, d - 2);
+    lv_obj_set_style_radius(i, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(i, lv_color_hex(x_bg()), 0);
+    lv_obj_set_style_bg_opa(i, LV_OPA_COVER, 0);
+}
+static void xt_mono(lv_obj_t *p, int cx, int y, int size, uint32_t col) {
+    static const lv_point_t a18[] = { {0,0}, {16,16} }, b18[] = { {16,0}, {0,16} };
+    static const lv_point_t a26[] = { {0,0}, {24,24} }, b26[] = { {24,0}, {0,24} };
+    const lv_point_t *a = size > 18 ? a26 : a18;
+    const lv_point_t *b = size > 18 ? b26 : b18;
+    int n = size > 18 ? 2 : 2;
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *l = lv_line_create(p);
+        lv_line_set_points(l, i ? b : a, n);
+        lv_obj_set_pos(l, cx - size / 2, y);
+        lv_obj_set_style_line_color(l, lv_color_hex(col), 0);
+        lv_obj_set_style_line_width(l, 2, 0);
+        lv_obj_set_style_line_rounded(l, true, 0);
+        lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+static lv_point_t xt_orbit1[49], xt_orbit2[49], xt_wave1[33], xt_wave2[33];
+static void xt_orbit(lv_obj_t *p, int cx, int cy, int rx, int ry, uint32_t col, int opa, bool second) {
+    lv_point_t *pts = second ? xt_orbit2 : xt_orbit1;
+    for (int i = 0; i < 49; i++) {
+        float a = (float)i * 6.2831853f / 48.0f;
+        pts[i].x = cx + (int)(cosf(a) * rx);
+        pts[i].y = cy + (int)(sinf(a) * ry);
+    }
+    lv_obj_t *l = lv_line_create(p);
+    lv_line_set_points(l, pts, 49);
+    lv_obj_set_style_line_color(l, lv_color_hex(col), 0);
+    lv_obj_set_style_line_width(l, 1, 0);
+    lv_obj_set_style_line_opa(l, opa, 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+}
+static void xt_wave(lv_obj_t *p, int cx, int baseY, int halfW, int amp, float ph, uint32_t col, int width, int opa, bool second) {
+    lv_point_t *pts = second ? xt_wave2 : xt_wave1;
+    for (int i = 0; i < 33; i++) {
+        int x = cx - halfW + (2 * halfW * i) / 32;
+        pts[i].x = x;
+        pts[i].y = baseY + (int)(sinf((float)i * 0.42f + ph) * amp);
+    }
+    lv_obj_t *l = lv_line_create(p);
+    lv_line_set_points(l, pts, 33);
+    lv_obj_set_style_line_color(l, lv_color_hex(col), 0);
+    lv_obj_set_style_line_width(l, width, 0);
+    lv_obj_set_style_line_opa(l, opa, 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+}
+static void xt_root_back_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (!x_back()) x_goto_top(1);
+}
+static void xt_back_btn(lv_obj_t *p) {
+    lv_obj_t *b = lv_btn_create(p);
+    lv_obj_remove_style_all(b);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(b, 44, 38);
+    lv_obj_set_pos(b, 8, 6);
+    lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, LV_SYMBOL_LEFT);
+    lv_obj_set_style_text_color(l, lv_color_hex(x_accent()), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, xt_root_back_cb, LV_EVENT_CLICKED, NULL);
+}
+static void xt_top_dots(lv_obj_t *p) {
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *d = lv_obj_create(p);
+        lv_obj_remove_style_all(d);
+        lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(d, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(d, 362 + i * 9, 16);
+        lv_obj_set_size(d, 4, 4);
+        lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(d, lv_color_hex(x_smoke()), 0);
+        lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+    }
+}
+static void xt_top_gamepad(lv_obj_t *p, uint32_t col) {
+    lv_obj_t *b = lv_obj_create(p);
+    lv_obj_remove_style_all(b);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(b, 186, 8);
+    lv_obj_set_size(b, 38, 24);
+    lv_obj_set_style_radius(b, 12, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(col), 0);
+    lv_obj_set_style_border_width(b, 2, 0);
+    lv_obj_set_style_shadow_color(b, lv_color_hex(col), 0);
+    lv_obj_set_style_shadow_width(b, 10, 0);
+    lv_obj_set_style_shadow_opa(b, 110, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+    lv_obj_t *h = lv_obj_create(b); lv_obj_remove_style_all(h); lv_obj_clear_flag(h, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(h, 8, 10); lv_obj_set_size(h, 10, 2); lv_obj_set_style_bg_color(h, lv_color_hex(col), 0); lv_obj_set_style_bg_opa(h, LV_OPA_COVER, 0);
+    lv_obj_t *v = lv_obj_create(b); lv_obj_remove_style_all(v); lv_obj_clear_flag(v, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(v, 12, 6); lv_obj_set_size(v, 2, 10); lv_obj_set_style_bg_color(v, lv_color_hex(col), 0); lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *d = lv_obj_create(b); lv_obj_remove_style_all(d); lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(d, 24 + i * 5, 7 + i * 5); lv_obj_set_size(d, 3, 3);
+        lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0); lv_obj_set_style_bg_color(d, lv_color_hex(col), 0); lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+    }
+}
+static void xt_top_book(lv_obj_t *p, uint32_t col) {
+    static const lv_point_t l1[] = { {0,2}, {9,4}, {9,20}, {0,18}, {0,2} };
+    static const lv_point_t r1[] = { {10,4}, {19,2}, {19,18}, {10,20} };
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *l = lv_line_create(p);
+        lv_line_set_points(l, i ? r1 : l1, i ? 4 : 5);
+        lv_obj_set_pos(l, 190, 8);
+        lv_obj_set_style_line_color(l, lv_color_hex(col), 0);
+        lv_obj_set_style_line_width(l, 2, 0);
+        lv_obj_set_style_line_rounded(l, true, 0);
+        lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+static void xt_corners(lv_obj_t *p) {
+    static const lv_point_t a[] = { {0,0}, {26,26} };
+    static const lv_point_t b[] = { {0,26}, {26,0} };
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *l = lv_line_create(p);
+        lv_line_set_points(l, i ? b : a, 2);
+        lv_obj_set_pos(l, i ? LCD_WIDTH - 34 : 8, 450);
+        lv_obj_set_style_line_color(l, lv_color_hex(x_accent()), 0);
+        lv_obj_set_style_line_width(l, 2, 0);
+        lv_obj_set_style_line_rounded(l, true, 0);
+        lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+static int xt_lib_icon(const char *cat) {
+    if (!strcmp(cat, "chemistry")) return 2;
+    if (!strcmp(cat, "physics")) return 3;
+    if (!strcmp(cat, "biology")) return 17;
+    if (!strcmp(cat, "maths")) return 1;
+    if (!strcmp(cat, "engineering") || !strcmp(cat, "robotics")) return 4;
+    if (!strcmp(cat, "electronics") || !strcmp(cat, "programming")) return 5;
+    if (!strcmp(cat, "astronomy")) return 3;
+    if (!strcmp(cat, "health")) return 10;
+    return 8;
+}
+
 // ---- Card row builders ----------------------------------------------------
 static void card_row_base(lv_obj_t *parent, lv_obj_t **out_row) {
     lv_obj_t *row = lv_obj_create(parent);
     lv_obj_remove_style_all(row);
     lv_obj_set_size(row, LV_PCT(100), 72);
-    lv_obj_set_style_bg_color(row, lv_color_hex(theme_fg()), 0);
+    // v1.1.3: Xander Setup cards follow the selected Xander-only theme.
+    lv_obj_set_style_bg_color(row, lv_color_hex(x_ink()), 0);
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(row, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_border_color(row, lv_color_hex(x_accent()), 0);
     lv_obj_set_style_border_width(row, 1, 0);
     lv_obj_set_style_border_opa(row, 60, 0);
+    if (x_og()) {
+        lv_obj_set_style_shadow_color(row, lv_color_hex(x_accent()), 0);
+        lv_obj_set_style_shadow_width(row, 6, 0);
+        lv_obj_set_style_shadow_opa(row, 70, 0);
+    }
     lv_obj_set_style_radius(row, 14, 0);
     lv_obj_set_style_pad_left(row, 14, 0);
     lv_obj_set_style_pad_right(row, 14, 0);
@@ -8750,13 +9704,13 @@ static void card_row_base(lv_obj_t *parent, lv_obj_t **out_row) {
 static void card_labels(lv_obj_t *row, const char *title, const char *subtitle) {
     lv_obj_t *t = lv_label_create(row);
     lv_label_set_text(t, title);
-    lv_obj_set_style_text_color(t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(x_parchment()), 0);
     lv_obj_set_style_text_font(t, &lv_font_montserrat_18, 0);
     lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 0);
     if (subtitle && subtitle[0]) {
         lv_obj_t *s = lv_label_create(row);
         lv_label_set_text(s, subtitle);
-        lv_obj_set_style_text_color(s, lv_color_hex(0x888888), 0);
+        lv_obj_set_style_text_color(s, lv_color_hex(x_smoke()), 0);
         lv_obj_set_style_text_font(s, &lv_font_montserrat_12, 0);
         lv_obj_align(s, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     }
@@ -8770,7 +9724,14 @@ static lv_obj_t *card_toggle(lv_obj_t *parent, const char *title,
     lv_obj_t *sw = lv_switch_create(row);
     lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
     if (initial) lv_obj_add_state(sw, LV_STATE_CHECKED);
-    lv_obj_set_style_bg_color(sw, lv_color_hex(theme_accent()),
+    // v1.1.3: switch track, knob and on-state follow the Xander theme.
+    lv_obj_set_style_bg_color(sw, lv_color_hex(x_ink()), LV_PART_MAIN);
+    lv_obj_set_style_border_color(sw, lv_color_hex(x_smoke()), LV_PART_MAIN);
+    lv_obj_set_style_border_width(sw, 1, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(x_parchment()), LV_PART_KNOB);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(x_ink()),
+                              LV_PART_KNOB | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(x_accent()),
                               LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
     return sw;
@@ -8784,13 +9745,13 @@ static void card_slider(lv_obj_t *parent, const char *title,
     lv_obj_set_size(row, LV_PCT(100), 88);
     lv_obj_t *t = lv_label_create(row);
     lv_label_set_text(t, title);
-    lv_obj_set_style_text_color(t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(x_parchment()), 0);
     lv_obj_set_style_text_font(t, &lv_font_montserrat_18, 0);
     lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 0);
     if (subtitle && subtitle[0]) {
         lv_obj_t *s = lv_label_create(row);
         lv_label_set_text(s, subtitle);
-        lv_obj_set_style_text_color(s, lv_color_hex(0x888888), 0);
+        lv_obj_set_style_text_color(s, lv_color_hex(x_smoke()), 0);
         lv_obj_set_style_text_font(s, &lv_font_montserrat_12, 0);
         lv_obj_align(s, LV_ALIGN_TOP_LEFT, 0, 24);
     }
@@ -8799,10 +9760,10 @@ static void card_slider(lv_obj_t *parent, const char *title,
     lv_obj_align(sl, LV_ALIGN_BOTTOM_MID, 0, 4);
     lv_slider_set_range(sl, lo, hi);
     lv_slider_set_value(sl, val, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(sl, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(sl, lv_color_hex(theme_primary()),
+    lv_obj_set_style_bg_color(sl, lv_color_hex(x_dim()), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(x_accent()),
                               LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(sl, lv_color_hex(theme_accent()),
+    lv_obj_set_style_bg_color(sl, lv_color_hex(x_accent()),
                               LV_PART_KNOB);
     lv_obj_add_event_cb(sl, cb, LV_EVENT_VALUE_CHANGED, NULL);
 }
@@ -8815,11 +9776,19 @@ static void card_dropdown(lv_obj_t *parent, const char *title,
     lv_obj_t *dd = lv_dropdown_create(row);
     lv_dropdown_set_options(dd, opts ? opts : "");
     lv_dropdown_set_selected(dd, selected);
-    lv_obj_set_width(dd, 160);
+    lv_obj_set_width(dd, 190);
     lv_obj_align(dd, LV_ALIGN_RIGHT_MID, 0, 0);
-    lv_obj_set_style_bg_color(dd, lv_color_hex(0x0A0A0A), 0);
-    lv_obj_set_style_border_color(dd, lv_color_hex(theme_primary()), 0);
-    lv_obj_set_style_text_color(dd, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_color(dd, lv_color_hex(x_ink()), 0);
+    lv_obj_set_style_border_color(dd, lv_color_hex(x_accent()), 0);
+    lv_obj_set_style_text_color(dd, lv_color_hex(x_parchment()), 0);
+    lv_obj_set_style_text_font(dd, &lv_font_montserrat_12, 0);
+    lv_obj_t *lst = lv_dropdown_get_list(dd);
+    if (lst) {
+        lv_obj_set_style_bg_color(lst, lv_color_hex(x_ink()), 0);
+        lv_obj_set_style_border_color(lst, lv_color_hex(x_accent()), 0);
+        lv_obj_set_style_text_color(lst, lv_color_hex(x_parchment()), 0);
+        lv_obj_set_style_text_font(lst, &lv_font_montserrat_12, 0);
+    }
     lv_obj_add_event_cb(dd, cb, LV_EVENT_VALUE_CHANGED, NULL);
 }
 
@@ -8832,7 +9801,7 @@ static void card_action(lv_obj_t *parent, const char *title,
     lv_obj_set_size(btn, 110, 44);
     lv_obj_align(btn, LV_ALIGN_RIGHT_MID, 0, 0);
     lv_obj_set_style_radius(btn, 22, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x0A0A0A), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(x_ink()), 0);
     lv_obj_set_style_border_color(btn, lv_color_hex(accent), 0);
     lv_obj_set_style_border_width(btn, 1, 0);
     lv_obj_t *bl = lv_label_create(btn);
@@ -8841,6 +9810,280 @@ static void card_action(lv_obj_t *parent, const char *title,
     lv_obj_set_style_text_font(bl, &lv_font_montserrat_14, 0);
     lv_obj_center(bl);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+}
+
+// ============================================================================
+//  v7.2 -- SETTINGS: grouped, big-target list (dark navy / cyan / white).
+//  Same callbacks and NVS keys as before; rows are 62 px or taller.
+// ============================================================================
+static lv_obj_t *srow(lv_obj_t *list, int h) {
+    lv_obj_t *r = lv_obj_create(list);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, LV_PCT(100), h);
+    lv_obj_set_style_radius(r, 16, 0);
+    lv_obj_set_style_bg_color(r, lv_color_hex(LUI_CARD), 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(r, lv_color_hex(LUI_LINE), 0);
+    lv_obj_set_style_border_width(r, 1, 0);
+    lv_obj_set_style_pad_left(r, 14, 0);
+    lv_obj_set_style_pad_right(r, 14, 0);
+    lv_obj_set_style_pad_top(r, 0, 0);
+    lv_obj_set_style_pad_bottom(r, 0, 0);
+    lv_obj_set_style_bg_color(r, lv_color_hex(0x132B47), LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(r, lv_color_hex(LUI_CYAN), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(r, 2, LV_STATE_PRESSED);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+    return r;
+}
+
+static void slabel(lv_obj_t *r, const char *title, const char *hint) {
+    lv_obj_t *t = lui_lbl(r, title, 0xFFFFFF, &lv_font_montserrat_18, 0);
+    lv_obj_set_pos(t, 0, (hint && hint[0]) ? 9 : 20);
+    if (hint && hint[0]) {
+        lv_obj_t *h = lui_lbl(r, hint, LUI_GREY, &lv_font_montserrat_12, 0);
+        lv_obj_set_pos(h, 0, 34);
+    }
+}
+
+static void shead(lv_obj_t *list, const char *txt) {
+    lv_obj_t *l = lui_lbl(list, txt, LUI_CYAN, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_letter_space(l, 2, 0);
+    lv_obj_set_style_translate_x(l, 12, 0);
+}
+
+static void s_toggle_row_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    lv_obj_t *sw = (lv_obj_t *)lv_event_get_user_data(e);
+    if (lv_obj_has_state(sw, LV_STATE_CHECKED)) lv_obj_clear_state(sw, LV_STATE_CHECKED);
+    else lv_obj_add_state(sw, LV_STATE_CHECKED);
+    lv_event_send(sw, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static lv_obj_t *s_toggle(lv_obj_t *list, const char *title, const char *hint,
+                          bool init, lv_event_cb_t cb) {
+    lv_obj_t *r = srow(list, 62);
+    slabel(r, title, hint);
+    lv_obj_t *sw = lv_switch_create(r);
+    lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
+    if (init) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(LUI_CYAN), LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(r, s_toggle_row_cb, LV_EVENT_CLICKED, sw);
+    return sw;
+}
+
+static void s_action(lv_obj_t *list, const char *title, const char *hint,
+                     const char *right, uint32_t col, lv_event_cb_t cb) {
+    lv_obj_t *r = srow(list, 62);
+    slabel(r, title, hint);
+    lv_obj_t *rl = lui_lbl(r, right, col, &lv_font_montserrat_16, 0);
+    lv_obj_align(rl, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(r, cb, LV_EVENT_CLICKED, NULL);
+}
+
+static void s_dropdown(lv_obj_t *list, const char *title, const char *hint,
+                       const char *opts, int sel, lv_event_cb_t cb) {
+    lv_obj_t *r = srow(list, 62);
+    slabel(r, title, hint);
+    lv_obj_t *dd = lv_dropdown_create(r);
+    lv_dropdown_set_options(dd, opts ? opts : "");
+    lv_dropdown_set_selected(dd, sel);
+    lv_obj_set_size(dd, 150, 36);
+    lv_obj_align(dd, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(dd, lv_color_hex(0x0A1628), 0);
+    lv_obj_set_style_border_color(dd, lv_color_hex(LUI_CYAN), 0);
+    lv_obj_set_style_text_color(dd, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(dd, &lv_font_montserrat_14, 0);
+    lv_obj_add_event_cb(dd, cb, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static void s_slider(lv_obj_t *list, const char *title, const char *hint,
+                     int lo, int hi, int val, lv_event_cb_t cb) {
+    lv_obj_t *r = srow(list, 84);
+    slabel(r, title, hint);
+    char b[8]; snprintf(b, sizeof(b), "%d%%", (val * 100 + 127) / 255);
+    g_set_bright_lbl = lui_lbl(r, b, LUI_CYAN, &lv_font_montserrat_16, 0);
+    lv_obj_align(g_set_bright_lbl, LV_ALIGN_TOP_RIGHT, 0, 9);
+    lv_obj_t *sl = lv_slider_create(r);
+    lv_obj_set_width(sl, LCD_WIDTH - 92);
+    lv_obj_align(sl, LV_ALIGN_BOTTOM_MID, 0, -12);
+    lv_slider_set_range(sl, lo, hi);
+    lv_slider_set_value(sl, val, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(0x24344E), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(LUI_CYAN), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_set_ext_click_area(sl, 18);
+    lv_obj_add_event_cb(sl, cb, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static void settings_clock_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (g_dev_screen || g_wp_picker_screen) {
+        // Leaving a sub-screen directly: fade to the clock and free it.
+        g_dev_screen = nullptr;
+        g_wp_picker_screen = nullptr;
+        settings_wp_grid = nullptr;
+        current_screen = SCREEN_FACE;
+        lv_scr_load_anim(screens[SCREEN_FACE], LV_SCR_LOAD_ANIM_FADE_ON,
+                         SCREEN_SWITCH_ANIM_MS, 0, true);
+        return;
+    }
+    goto_screen(SCREEN_FACE);
+}
+
+static void settings_left_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    goto_screen(SCREEN_APPS);
+}
+static void settings_right_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    goto_screen(SCREEN_BATTERY);
+}
+static void settings_build() {
+    g_set_bright_lbl = nullptr;
+    lv_obj_t *s = lv_obj_create(NULL);
+    screens[SCREEN_SETTINGS] = s;
+    lv_obj_set_style_bg_color(s, lv_color_hex(0x050A16), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *h1 = lui_lbl(s, "Settings", 0xFFFFFF, &lv_font_montserrat_28, 0);
+    lv_obj_set_pos(h1, 68, 18);
+    lv_obj_t *h2 = lui_lbl(s, "tap a row to change", LUI_GREY, &lv_font_montserrat_12, 0);
+    lv_obj_set_pos(h2, 70, 54);
+
+    // v1.1.6: left = app list, right = battery card.  Same as a clear
+    // horizontal swipe on this screen.
+    {
+        lv_obj_t *lb = lui_box(s, 0, 0, 44, 40, LUI_CARD, 255, 20, LUI_CYAN, 1);
+        lv_obj_align(lb, LV_ALIGN_TOP_LEFT, 14, 24);
+        lv_obj_add_flag(lb, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *ll = lui_lbl(lb, LV_SYMBOL_LEFT, 0xFFFFFF, &lv_font_montserrat_18, 0);
+        lv_obj_center(ll);
+        lv_obj_add_event_cb(lb, settings_left_cb, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *rb = lui_box(s, 0, 0, 44, 40, LUI_CARD, 255, 20, LUI_CYAN, 1);
+        lv_obj_align(rb, LV_ALIGN_TOP_RIGHT, -104, 24);
+        lv_obj_add_flag(rb, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *rl = lui_lbl(rb, LV_SYMBOL_RIGHT, 0xFFFFFF, &lv_font_montserrat_18, 0);
+        lv_obj_center(rl);
+        lv_obj_add_event_cb(rb, settings_right_cb, LV_EVENT_CLICKED, NULL);
+    }
+
+    lv_obj_t *clk = lui_box(s, 0, 0, 84, 36, LUI_CARD, 255, 18, LUI_CYAN, 1);
+    lv_obj_align(clk, LV_ALIGN_TOP_RIGHT, -14, 26);
+    lv_obj_add_flag(clk, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *cl = lui_lbl(clk, LV_SYMBOL_HOME " Clock", 0xFFFFFF, &lv_font_montserrat_12, 0);
+    lv_obj_center(cl);
+    lv_obj_add_event_cb(clk, settings_clock_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *list = lv_obj_create(s);
+    // v1.1.1: a vertical drag here scrolls the Settings list, it does not
+    // navigate.  Without this flag a scroll was classified as an up/down swipe
+    // and threw the user out to the Apps screen.
+    lv_obj_add_flag(list, LV_OBJ_FLAG_USER_1);
+    lv_obj_set_size(list, LCD_WIDTH - 16, LCD_HEIGHT - 100);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_pad_all(list, 8, 0);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_bg_color(list, lv_color_hex(LUI_CYAN), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(list, 120, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(list, 3, LV_PART_SCROLLBAR);
+
+    // ---- QUICK: the most used settings, at the top -------------------------
+    shead(list, "QUICK");
+    s_slider(list, "Brightness", "drag to dim or brighten",
+             20, 255, g_cur_brightness, cards_on_brightness_cb);
+    s_action(list, "Watch face", "switch or delete SD faces",
+             "Open", LUI_CYAN, cards_open_faces_cb);
+    s_dropdown(list, "Launcher Style", "how apps are shown",
+               "Pill list\n3D CoverFlow\nGrid", (int)g_launcher_style, cards_on_style_cb);
+    s_toggle(list, "Wi-Fi radio", "resyncs clock every 12 h",
+             g_wifi_toggle, cards_on_wifi_cb);
+
+    // ---- DISPLAY -----------------------------------------------------------
+    shead(list, "DISPLAY");
+    s_dropdown(list, "Screen timeout", "idle seconds before dark",
+               "10 s\n15 s\n30 s\n60 s", pm_timeout_index(), cards_on_timeout_cb);
+    s_toggle(list, "Night mode", "dim now until switched off",
+             g_pmNightManual, cards_on_night_cb);
+    s_toggle(list, "Night schedule", "22:00 - 07:00 auto dim",
+             g_pmNightSched, cards_on_night_sched_cb);
+    s_toggle(list, "Auto sleep", "10 min dark = deep sleep",
+             g_pmDeepOn, cards_on_deep_cb);
+    {
+        static String theme_opts;
+        theme_opts = "";
+        for (int i = 0; i < theme_count(); i++) {
+            if (i) theme_opts += "\n";
+            theme_opts += theme_name_at(i);
+        }
+        s_dropdown(list, "Theme", "color palette",
+                   theme_opts.c_str(), g_theme_idx, cards_on_theme_cb);
+    }
+    s_dropdown(list, "Power profile", "battery use mode",
+               "Power Saver\nBalanced\nPerformance",
+               pm_profile_index(), cards_on_power_profile_cb);
+
+    // ---- LOOK --------------------------------------------------------------
+    shead(list, "LOOK");
+    if (g_photo_count > 0) {
+        static String wp_opts;
+        wp_opts = "";
+        for (int i = 0; i < g_photo_count; i++) {
+            if (i) wp_opts += "\n";
+            wp_opts += wp_display_name(i);
+        }
+        s_dropdown(list, "Quick wallpaper", "swap without opening picker",
+                   wp_opts.c_str(), g_photo_idx, cards_on_quick_wp_cb);
+    }
+    s_action(list, "Wallpaper", "browse all wallpapers",
+             "Open", LUI_CYAN, cards_open_wallpaper_cb);
+
+    // ---- NETWORK -----------------------------------------------------------
+    shead(list, "NETWORK");
+    s_action(list, "Join a network", "scan, password, sync time",
+             "Open", LUI_CYAN, cards_open_wifi_cb);
+    s_action(list, "Reconnect", "uses networks already saved",
+             "Run", LUI_CYAN, cards_reconnect_wifi_cb);
+    g_ble_switch = s_toggle(list, "Bluetooth", "companion link; off saves power",
+                            g_ble_toggle, cards_on_ble_cb);
+    wb_add_settings_card(list);
+    s_toggle(list, "App switch hints", "phone may open other OS",
+             wb_hints_get(), cards_on_hints_cb);
+
+    // ---- UPDATE ------------------------------------------------------------
+    shead(list, "UPDATE");
+    s_action(list, "Update Now", "Stable or Experimental over WiFi",
+             "Open", LUI_CYAN, cards_open_update_cb);
+    s_toggle(list, "Night updates", "03:00 on charger, screen dark",
+             upd_night_on(), cards_on_night_upd_cb);
+    s_dropdown(list, "Check days", "night check minimum gap",
+               "1 day\n7 days\n14 days\n20 days\n30 days\n60 days",
+               upd_days_index(), cards_on_upd_days_cb);
+
+    // ---- SYSTEM ------------------------------------------------------------
+    shead(list, "SYSTEM");
+    s_action(list, "Xander", "offline companion",
+             "Open", LUI_CYAN, xander_open_home_cb);
+    s_action(list, "Xander Setup", "voice, always-on, stats",
+             "Setup", LUI_CYAN, xander_open_settings_cb);
+    s_action(list, "Resync SD card", "remount + rescan apps",
+             "Run", LUI_CYAN, cards_resync_sd_cb);
+    s_action(list, "Developer Info", "heap / build / counts",
+             "View", LUI_CYAN, cards_open_developer_cb);
+    s_action(list, "Deep sleep", "POWER or BOOT wakes it",
+             "Sleep", LUI_CYAN, cards_deep_sleep_cb);
+    s_action(list, "Factory Reset", "wipes NVS + reboots",
+             "Reset", 0xFF6B6B, cards_factory_reset_cb);
 }
 
 // ============================================================================
@@ -8866,27 +10109,18 @@ static void card_action(lv_obj_t *parent, const char *title,
 // ############################################################################
 
 // ---- v1.9 identity: one colour, one dial, one voice -----------------------
-// Xander took theme_primary() everywhere, so he looked like whichever of the
-// eleven palettes was active -- grey in Terminal Mono, pink in Synthwave.  This
-// one warm accent is HIS: wordmark, orb, live pip, reply bubble border.  Every
-// other surface stays themed, so the layer still belongs to the launcher.
-#define X_ACCENT 0xFFC24B
-
-// ---- v2.13j: the Hawthorne palette ----------------------------------------
-// Xander is Xander Hawthorne, so the layer stops being "a dark UI with an amber
-// accent" and becomes an estate's stationery: ink paper, brass, oxblood, and
-// parchment for anything he says.  There are no bitmaps in this sketch -- the
-// fonts and the letter-spacing are the whole visual language -- so the palette
-// and the monogram do the identity work.
-#define X_INK        0x0B0A0C   // paper
-#define X_BRASS      X_ACCENT   // the family colour, already in place
-#define X_OXBLOOD    0x8E2A38   // the seal, and a softer error tone
-#define X_PARCHMENT  0xF3EAD9   // his voice
-#define X_SMOKE      0x8B8175   // microcaps, quiet labels
-// v2.15: failure got a seal (X_OXBLOOD) but success was still X_MOSS -- a
-// status LED.  One warm green, sitting beside the brass the way the seal sits
-// beside the ink, so a right answer reads as gilt rather than as neon.
-#define X_MOSS       0x9CCB8C   // a door that opened
+// v1.1.3: Xander's palette comes from kXPals[] (Ink & Brass, Amber, Neon).
+// The launcher's kThemes row is not touched.
+#define X_ACCENT    (x_accent())
+#define X_INK       (x_ink())
+#define X_BRASS     (x_accent())
+#define X_OXBLOOD   (x_oxblood())
+#define X_PARCHMENT (x_parchment())
+#define X_SMOKE     (x_smoke())
+#define X_MOSS      (x_moss())
+#define X_DIM       (x_dim())
+#define X_OFF       (x_off())
+#define X_COOL      (x_cool())
 #define X_NBANK(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 // Charm: 0 Dry (the plainest line only), 1 Charming, 2 Full Xander.  Persisted,
@@ -8941,6 +10175,12 @@ static const char *X_R_GIVE[]     = { "Here is one for you.",
                                      "Fresh trial. No keys.",
                                      "One door. One way through. Go.",
                                      "A trial, then. No borrowing." };
+static const char *X_R_JOKE[]     = { "I would tell a joke about doors. You would walk into it.",
+                                     "My family hid a fortune in puzzles. I got the sarcasm.",
+                                     "I have a photographic memory. Mostly of locked doors.",
+                                     "Patience is a virtue. I lost the key to it.",
+                                     "Two riddles walk into a bar. I had solved both.",
+                                     "I am not always right. I just keep score." };
 
 // ---- secrets (typed only) ---------------------------------------------------
 //  The spoken vocabulary is frozen by srmodels.bin (30 MultiNet phrases), so
@@ -9184,7 +10424,7 @@ enum XIntent {
   XI_BRIGHT_UP, XI_BRIGHT_DOWN, XI_BRIGHT_MAX, XI_BRIGHT_MIN, XI_BRIGHT_50,
   XI_RESTART, XI_SHUTDOWN,
   XI_GET_MEMORY, XI_GET_FREE_RAM, XI_GET_FLASH_STORAGE, XI_GET_SD_STATUS,
-  XI_GET_FREE_STORAGE, XI_GET_SYSTEM_STATUS,
+  XI_GET_FREE_STORAGE, XI_GET_SYSTEM_STATUS, XI_JOKE,
   XI_SWAP_SLOT, XI_SWAP_CANCEL,     // v1.7.1: DualBoot slot swap + its abort
   XI_SWAP_BACK                      // boot the DualBoot image already in ota_0
 };
@@ -9317,6 +10557,10 @@ static const XPhrase kPhrase[] = {
     { "how much storage is left",        XI_GET_FREE_STORAGE },
     { "free storage",                    XI_GET_FREE_STORAGE },
     { "system status",                   XI_GET_SYSTEM_STATUS },
+    { "tell me a joke",                  XI_JOKE },
+    { "joke",                            XI_JOKE },
+    { "something funny",                 XI_JOKE },
+    { "make me laugh",                   XI_JOKE },
 };
 #define X_NPHASE ((int)(sizeof(kPhrase)/sizeof(kPhrase[0])))
 
@@ -9534,6 +10778,17 @@ static int        g_x_sugg_sc[2] = { 0, 0 };
 static int        g_x_sugg_n = 0;
 static bool       g_x_kb = true;            // console: software keyboard is up
 static bool       g_x_voice_show = false;   // console: the spoken-phrase list is open
+// ---- v7.4 conversation state (last 5 messages, RAM only) -------------------
+#define X_HIST_N 5
+#define X_HIST_L 200
+static char       g_x_hist[X_HIST_N][X_HIST_L];
+static uint8_t    g_x_hist_who[X_HIST_N];    // 1 = you, 2 = Xander
+static int        g_x_hist_n = 0;
+static int        g_x_hist_view = 0;         // 0 = live, 1..n = older message
+static String     g_x_ask = "";              // ask that leads to the next reply
+static bool       g_x_thinking = false;      // quick ask: THINKING state first
+static int        g_x_qintent = 0;
+static uint32_t   g_x_qat = 0;
 
 // ---- module forward declarations -------------------------------------------
 static void xander_enter();
@@ -9748,6 +11003,8 @@ static void x_stats_load() {
     g_x_alwayson = g_xprefs.getBool("aon", false);
     g_x_bootmic  = g_xprefs.getBool("bootmic", true);   // default: on
     g_x_battlim  = g_xprefs.getInt("blim", 1);
+    g_x_theme    = g_xprefs.getInt("theme", 0);
+    if (g_x_theme < 0 || g_x_theme > 2) g_x_theme = 0;
     g_xprefs.end();
     g_x_loaded = true;
     // v2.15: only when NVS looks untouched.  A watch with real progress never
@@ -9842,6 +11099,7 @@ static void x_settings_save() {
     g_xprefs.putBool("bootmic", g_x_bootmic);
     g_xprefs.putInt("blim", g_x_battlim);
     g_xprefs.putInt("charm", g_x_charm);
+    g_xprefs.putInt("theme", g_x_theme);
     g_xprefs.end();
 }
 
@@ -9956,7 +11214,27 @@ static void x_set_resp(const char *s) {
     g_x_last = s;
     if (g_x_resp_lbl) lv_label_set_text(g_x_resp_lbl, s);
 }
+static void x_hist_push(uint8_t who, const String &s) {
+    if (g_x_hist_n >= X_HIST_N) {
+        for (int i = 0; i < X_HIST_N - 1; i++) {
+            memcpy(g_x_hist[i], g_x_hist[i + 1], X_HIST_L);
+            g_x_hist_who[i] = g_x_hist_who[i + 1];
+        }
+        g_x_hist_n = X_HIST_N - 1;
+    }
+    size_t n = s.length(); if (n > X_HIST_L - 1) n = X_HIST_L - 1;
+    memcpy(g_x_hist[g_x_hist_n], s.c_str(), n);
+    g_x_hist[g_x_hist_n][n] = 0;
+    g_x_hist_who[g_x_hist_n] = who;
+    g_x_hist_n++;
+    g_x_hist_view = 0;
+}
 static void x_finish_info() {   // reflect g_x_last after a non-navigating command
+    if (g_x_last.length()) {
+        if (g_x_ask.length()) { x_hist_push(1, g_x_ask); g_x_ask = ""; }
+        x_hist_push(2, g_x_last);
+    }
+    g_x_hist_view = 0;
     if (g_x_console) { if (g_x_resp_lbl) lv_label_set_text(g_x_resp_lbl, g_x_last.c_str()); }
     else             { x_render(); }
 }
@@ -10184,7 +11462,73 @@ static void x_strip_refresh() {
     lv_obj_set_style_text_font(g_x_strip, &lv_font_montserrat_12, 0);
 }
 
+static void x_header_ext(const char *title, const char *sub) {
+    if (x_depth()) xt_back_btn(g_x_scr);
+    if (x_goldT()) {
+        xt_mono(g_x_scr, 205, 9, 18, x_accent());
+        xt_top_dots(g_x_scr);
+    }
+    lv_obj_t *t = lv_label_create(g_x_scr);
+    lv_label_set_text(t, title);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(t, LCD_WIDTH - 92);
+    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(x_parchment()), 0);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_letter_space(t, 3, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, x_goldT() ? 34 : 14);
+    if (sub) {
+        lv_obj_t *s = lv_label_create(g_x_scr);
+        lv_label_set_text(s, sub);
+        lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(s, LCD_WIDTH - 92);
+        lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(s, lv_color_hex(x_smoke()), 0);
+        lv_obj_set_style_text_font(s, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_letter_space(s, 2, 0);
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, x_goldT() ? 58 : 40);
+    }
+}
+static void xt_hero_header(const char *title, const char *sub, int artKind, int topIcon) {
+    if (x_coolT()) {
+        xt_hero(g_x_scr, 0, 0, LCD_WIDTH, 124, artKind);
+        if (topIcon == 18) xt_top_gamepad(g_x_scr, 0x5FE4FF);
+        else xt_top_book(g_x_scr, x_parchment());
+        lv_obj_t *t = lv_label_create(g_x_scr);
+        lv_label_set_text(t, title);
+        lv_obj_set_style_text_color(t, lv_color_hex(x_parchment()), 0);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_letter_space(t, 3, 0);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 42);
+        lv_obj_t *s = lv_label_create(g_x_scr);
+        lv_label_set_text(s, sub);
+        lv_obj_set_style_text_color(s, lv_color_hex(x_smoke()), 0);
+        lv_obj_set_style_text_font(s, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_letter_space(s, 2, 0);
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 68);
+    } else {
+        xt_back_btn(g_x_scr);
+        xt_mono(g_x_scr, 205, 9, 18, x_accent());
+        xt_top_dots(g_x_scr);
+        lv_obj_t *t = lv_label_create(g_x_scr);
+        lv_label_set_text(t, title);
+        lv_obj_set_style_text_color(t, lv_color_hex(x_parchment()), 0);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_letter_space(t, 3, 0);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 32);
+        lv_obj_t *s = lv_label_create(g_x_scr);
+        lv_label_set_text(s, sub);
+        lv_obj_set_style_text_color(s, lv_color_hex(x_smoke()), 0);
+        lv_obj_set_style_text_font(s, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_letter_space(s, 2, 0);
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 56);
+        xt_hero(g_x_scr, 0, 72, LCD_WIDTH, 78, artKind);
+        xt_corners(g_x_scr);
+    }
+}
+
 static void x_header(const char *title, const char *sub) {
+    if (x_ext()) { x_header_ext(title, sub); return; }
     // v1.8: any screen with a sub-view behind it gets a real back target.  The
     // puzzle card used to be the only one, with its own button in the same
     // corner; this is the single affordance every depth now shares.
@@ -10197,7 +11541,7 @@ static void x_header(const char *title, const char *sub) {
         lv_obj_set_style_bg_opa(bk, LV_OPA_TRANSP, 0);
         lv_obj_t *bl = lv_label_create(bk);
         lv_label_set_text(bl, LV_SYMBOL_LEFT);
-        lv_obj_set_style_text_color(bl, lv_color_hex(theme_primary()), 0);
+        lv_obj_set_style_text_color(bl, lv_color_hex(X_ACCENT), 0);
         lv_obj_set_style_text_font(bl, &lv_font_montserrat_16, 0);
         lv_obj_center(bl);
         lv_obj_add_event_cb(bk, x_back_cb, LV_EVENT_CLICKED, NULL);
@@ -10277,15 +11621,15 @@ static lv_obj_t *x_list_in(lv_obj_t *parent, int y, int h) {
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
     lv_obj_set_style_bg_opa(l, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(l, 0, 0);
-    lv_obj_set_style_pad_all(l, 6, 0);
-    lv_obj_set_style_pad_row(l, 10, 0);
+    lv_obj_set_style_pad_all(l, x_ext() ? 4 : 6, 0);
+    lv_obj_set_style_pad_row(l, x_ext() ? 4 : 10, 0);
     lv_obj_set_style_pad_right(l, 2, 0);
     // A hairline accent scrollbar instead of the default grey slab: the list is
     // the main surface on three of the four Xander screens.
     lv_obj_set_style_width(l, 3, LV_PART_SCROLLBAR);
     lv_obj_set_style_radius(l, 2, LV_PART_SCROLLBAR);
-    lv_obj_set_style_bg_color(l, lv_color_hex(theme_primary()), LV_PART_SCROLLBAR);
-    lv_obj_set_style_bg_opa(l, LV_OPA_40, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(l, lv_color_hex(X_COOL), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(l, LV_OPA_70, LV_PART_SCROLLBAR);
     lv_obj_set_flex_flow(l, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(l, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
     lv_obj_set_scroll_dir(l, LV_DIR_VER);
@@ -10295,6 +11639,8 @@ static lv_obj_t *x_list_in(lv_obj_t *parent, int y, int h) {
 static lv_obj_t *x_list(int y, int h) { return x_list_in(g_x_scr, y, h); }
 static lv_obj_t *x_row_btn(lv_obj_t *p, const char *txt, uint32_t border,
                            lv_event_cb_t cb, intptr_t ud) {
+    if (x_ext()) return xt_row(p, txt, border, -1, -1, X_ACCENT, X_ACCENT,
+                               false, false, x_goldT(), cb, ud);
     lv_obj_t *b = lv_btn_create(p);
     lv_obj_remove_style_all(b);
     lv_obj_set_width(b, LV_PCT(100));
@@ -10302,14 +11648,18 @@ static lv_obj_t *x_row_btn(lv_obj_t *p, const char *txt, uint32_t border,
     // v1.7.1: a gradient plus a chevron makes a row read as a row instead of a
     // flat bordered rectangle, and the fixed-height label ellipsises so a long
     // app or article title stops running under the arrow.
-    uint32_t fg = theme_fg();
-    lv_obj_set_style_bg_color(b, lv_color_hex(fg), 0);
-    lv_obj_set_style_bg_grad_color(b, lv_color_hex((fg & 0xFEFEFE) >> 1), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_grad_color(b, lv_color_hex((X_INK & 0xFEFEFE) >> 1), 0);
     lv_obj_set_style_bg_grad_dir(b, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(b, 14, 0);
     lv_obj_set_style_border_color(b, lv_color_hex(border), 0);
     lv_obj_set_style_border_width(b, 1, 0);
+    if (x_og()) {
+        lv_obj_set_style_shadow_color(b, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_shadow_width(b, 8, 0);
+        lv_obj_set_style_shadow_opa(b, 85, 0);
+    }
     lv_obj_set_style_pad_hor(b, 14, 0);
     lv_obj_set_style_pad_ver(b, 12, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_60, LV_STATE_PRESSED);
@@ -10318,7 +11668,7 @@ static lv_obj_t *x_row_btn(lv_obj_t *p, const char *txt, uint32_t border,
     lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
     lv_obj_set_width(l, LCD_WIDTH - 92);
     lv_obj_set_style_text_color(l, lv_color_hex(X_PARCHMENT), 0);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(l, x_og() ? &lv_font_montserrat_18 : &lv_font_montserrat_16, 0);
     lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_t *ch = lv_label_create(b);
     lv_label_set_text(ch, LV_SYMBOL_RIGHT);
@@ -10333,11 +11683,16 @@ static lv_obj_t *x_cbtn(lv_obj_t *parent, const char *txt, int w, uint32_t borde
     lv_obj_t *b = lv_btn_create(parent);
     lv_obj_remove_style_all(b);
     lv_obj_set_size(b, w, 50);
-    lv_obj_set_style_bg_color(b, lv_color_hex(theme_fg()), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(X_INK), 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(b, 14, 0);
     lv_obj_set_style_border_color(b, lv_color_hex(border), 0);
     lv_obj_set_style_border_width(b, 2, 0);
+    if (x_og()) {
+        lv_obj_set_style_shadow_color(b, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_shadow_width(b, 8, 0);
+        lv_obj_set_style_shadow_opa(b, 85, 0);
+    }
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, txt);
     lv_obj_set_style_text_color(l, lv_color_hex(X_PARCHMENT), 0);
@@ -10365,6 +11720,7 @@ static lv_obj_t *x_wraplbl(lv_obj_t *parent, const char *txt, int w, uint32_t co
 // their own action bars.
 static void x_goto_top(int top) {
     g_x_top = top;
+    g_x_thinking = false; g_x_qat = 0; g_x_hist_view = 0;
     if (top == 0) { g_x_puz_view = 0; g_x_puz_hint = false; g_x_puz_reveal = false; }
     if (top == 2) { g_x_kn_view = 0; g_x_kn_cat = ""; }
     if (top == 3) { g_x_st_view = 0; }
@@ -10389,6 +11745,55 @@ static void x_pager() {
     if (g_x_top == 0 && g_x_puz_view != 0) return;
     if (g_x_top == 2 && g_x_kn_view != 0) return;
     if (g_x_top == 3 && g_x_st_view != 0) return;
+    if (x_ext()) {
+        lv_obj_t *bar = lv_obj_create(g_x_scr);
+        lv_obj_remove_style_all(bar);
+        lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(bar, LCD_WIDTH - 16, 42);
+        lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -2);
+        lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(bar, 2, 0);
+        uint32_t act = (x_coolT() && g_x_top == 0) ? X_COOL : X_ACCENT;
+        for (int i = 0; i < 4; i++) {
+            lv_obj_t *hit = lv_btn_create(bar);
+            lv_obj_remove_style_all(hit);
+            lv_obj_clear_flag(hit, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_size(hit, 54, 40);
+            lv_obj_set_style_bg_opa(hit, LV_OPA_TRANSP, 0);
+            lv_obj_t *dot = lv_obj_create(hit);
+            lv_obj_remove_style_all(dot);
+            lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_clear_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+            bool on = (i == g_x_top);
+            bool pill = on && x_coolT() && g_x_top == 1;
+            int dw = on ? (pill ? 20 : 9) : 6;
+            int dh = on ? (pill ? 7 : 9) : 6;
+            lv_obj_set_size(dot, dw, dh);
+            lv_obj_set_style_radius(dot, 4, 0);
+            lv_obj_set_style_bg_color(dot, lv_color_hex(on ? act : X_OFF), 0);
+            lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+            if (on && x_goldT()) {
+                lv_obj_set_style_shadow_color(dot, lv_color_hex(act), 0);
+                lv_obj_set_style_shadow_width(dot, 8, 0);
+                lv_obj_set_style_shadow_opa(dot, 110, 0);
+            }
+            lv_obj_center(dot);
+            lv_obj_add_event_cb(hit, x_pip_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        }
+        lv_obj_t *ex = lv_btn_create(bar);
+        lv_obj_remove_style_all(ex);
+        lv_obj_clear_flag(ex, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(ex, 86, 40);
+        lv_obj_set_style_bg_opa(ex, LV_OPA_TRANSP, 0);
+        lv_obj_t *el = lv_label_create(ex);
+        lv_label_set_text(el, LV_SYMBOL_OK "  Exit");
+        lv_obj_set_style_text_color(el, lv_color_hex(x_parchment()), 0);
+        lv_obj_set_style_text_font(el, &lv_font_montserrat_12, 0);
+        lv_obj_center(el);
+        lv_obj_add_event_cb(ex, x_pager_exit_cb, LV_EVENT_CLICKED, NULL);
+        return;
+    }
     lv_obj_t *bar = lv_obj_create(g_x_scr);
     lv_obj_remove_style_all(bar);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
@@ -10408,7 +11813,7 @@ static void x_pager() {
         lv_obj_clear_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_size(dot, i == g_x_top ? 24 : 8, 8);
         lv_obj_set_style_radius(dot, 4, 0);
-        lv_obj_set_style_bg_color(dot, lv_color_hex(i == g_x_top ? X_ACCENT : 0x4E4E4E), 0);
+        lv_obj_set_style_bg_color(dot, lv_color_hex(i == g_x_top ? X_ACCENT : X_OFF), 0);
         lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
         lv_obj_center(dot);
         lv_obj_add_event_cb(hit, x_pip_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -10421,7 +11826,7 @@ static void x_pager() {
     lv_obj_set_style_border_width(ex, 0, 0);
     lv_obj_t *el = lv_label_create(ex);
     lv_label_set_text(el, LV_SYMBOL_DOWN "  exit");
-    lv_obj_set_style_text_color(el, lv_color_hex(X_SMOKE), 0);
+    lv_obj_set_style_text_color(el, lv_color_hex(X_PARCHMENT), 0);
     lv_obj_set_style_text_font(el, &lv_font_montserrat_12, 0);
     lv_obj_center(el);
     lv_obj_add_event_cb(ex, x_pager_exit_cb, LV_EVENT_CLICKED, NULL);
@@ -10471,10 +11876,11 @@ static void x_chip_cb(lv_event_t *e) {
             return;
         }
         g_x_reset_arm = 0;
+        g_x_ask = kChips[ud - 2000].label;
         x_do(it);
     }
     else if (ud >= 1000) x_launch_app((int)(ud - 1000));
-    else                 x_do(kTmpl[ud].intent);
+    else                 { g_x_ask = kTmpl[ud].label; x_do(kTmpl[ud].intent); }
 }
 // puzzle
 static void x_puz_cat_cb(lv_event_t *e) {
@@ -10606,11 +12012,16 @@ static lv_obj_t *x_opt_btn(lv_obj_t *p, const char *tag, const char *txt,
     lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_width(b, LV_PCT(100));
     lv_obj_set_height(b, 46);
-    lv_obj_set_style_bg_color(b, lv_color_hex(theme_fg()), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_70, 0);
-    lv_obj_set_style_radius(b, 12, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_opa(b, x_ext() ? LV_OPA_COVER : LV_OPA_70, 0);
+    lv_obj_set_style_radius(b, x_ext() ? 16 : 12, 0);
     lv_obj_set_style_border_color(b, lv_color_hex(border), 0);
-    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_border_width(b, x_ext() ? 2 : 1, 0);
+    if (x_og()) {
+        lv_obj_set_style_shadow_color(b, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_shadow_width(b, 8, 0);
+        lv_obj_set_style_shadow_opa(b, 85, 0);
+    }
     lv_obj_set_style_pad_hor(b, 10, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_PRESSED);
     lv_obj_t *t = lv_label_create(b);
@@ -10729,7 +12140,7 @@ static void x_orb_breathe() {
     lv_anim_init(&a);
     lv_anim_set_var(&a, g_x_orb_obj);
     lv_anim_set_exec_cb(&a, x_orb_shadow_cb);
-    lv_anim_set_values(&a, 18, 46);
+    lv_anim_set_values(&a, 10, 26);
     lv_anim_set_time(&a, 900);
     lv_anim_set_playback_time(&a, 900);
     lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
@@ -11078,8 +12489,8 @@ static void x_render_stories() {
     lv_obj_remove_style_all(box);
     lv_obj_set_size(box, LCD_WIDTH - 24, 230);
     lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 56);
-    lv_obj_set_style_bg_color(box, lv_color_hex(theme_fg()), 0);
-    lv_obj_set_style_bg_grad_color(box, lv_color_hex((theme_fg() & 0xFEFEFE) >> 1), 0);
+    lv_obj_set_style_bg_color(box, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_grad_color(box, lv_color_hex((X_INK & 0xFEFEFE) >> 1), 0);
     lv_obj_set_style_bg_grad_dir(box, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(box, 16, 0);
@@ -11142,179 +12553,387 @@ static void x_orb_tap_cb(lv_event_t *) {
     x_finish_info();
 }
 
-static void x_render_home() {
-    x_header("XANDER", NULL);
-    // orb
-    lv_obj_t *orb = lv_obj_create(g_x_scr);
-    lv_obj_remove_style_all(orb);
-    // v2.13i: 52 px, top-left, beside the bubble.  At 96 px centred it was a
-    // logo floating above a stack of unrelated bands; attached to the speech it
-    // becomes the speaker, and the page gets a single focal point.
-    lv_obj_set_size(orb, 52, 52);
-    lv_obj_align(orb, LV_ALIGN_TOP_LEFT, 18, 58);
-    lv_obj_set_style_radius(orb, LV_RADIUS_CIRCLE, 0);
-    // v1.9: idle and amused share his accent, so the orb stays recognisably his
-    // in every palette; busy keeps the theme colour so a long NTP still reads
-    // as "working" rather than "pleased".
-    uint32_t oc = (g_x_orb == 1) ? X_MOSS : (g_x_orb == 2) ? theme_danger()
-                : (g_x_orb == 3) ? theme_primary() : X_ACCENT;
-    g_x_orb_obj = orb;
-    lv_obj_set_style_bg_color(orb, lv_color_hex(theme_fg()), 0);
-    lv_obj_set_style_bg_opa(orb, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(orb, lv_color_hex(oc), 0);
-    lv_obj_set_style_border_width(orb, 3, 0);
-    lv_obj_set_style_shadow_color(orb, lv_color_hex(oc), 0);
-    lv_obj_set_style_shadow_width(orb, 18, 0);
-    lv_obj_set_style_shadow_opa(orb, 110, 0);
-    lv_obj_clear_flag(orb, LV_OBJ_FLAG_SCROLLABLE);
-    // An inner ring reads as a lens and gives the orb depth without a second
-    // bitmap; it also widens the coloured area when the state colour changes.
-    lv_obj_t *ring = lv_obj_create(orb);
+// ---- v7.4: quick ask row, reply scroll, three-state conversation screen -----
+static void x_quick_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    if (g_x_thinking) return;
+    int which = (int)(intptr_t)lv_event_get_user_data(e);
+    g_x_ask = which == 0 ? "Time" : which == 1 ? "Battery" : "Funny";
+    g_x_qintent = which == 0 ? XI_GET_TIME : which == 1 ? XI_SHOW_BATTERY : XI_JOKE;
+    g_x_thinking = true;
+    g_x_last = "";
+    g_x_hist_view = 0;
+    g_x_orb = 3;
+    g_x_qat = millis() + 650UL;      // hold THINKING briefly, then answer
+    x_render();
+}
+static void x_reply_scroll_cb(void *obj, int32_t v) {
+    lv_obj_set_y((lv_obj_t *)obj, (lv_coord_t)v);
+}
+static void x_render_home_ext() {
+    const bool thinking = g_x_thinking || g_x_orb == 3;
+    const bool hist = (g_x_hist_view > 0 && g_x_hist_view <= g_x_hist_n);
+    int state = 0;
+    const char *txt = "";
+    if (hist) {
+        int i = g_x_hist_n - g_x_hist_view;
+        state = (g_x_hist_who[i] == 1) ? 3 : 2;
+        txt = g_x_hist[i];
+    } else if (thinking) {
+        state = 1; txt = "Thinking...";
+    } else if (g_x_last.length()) {
+        state = 2; txt = g_x_last.c_str();
+    } else {
+        txt = g_x_greet.length() ? g_x_greet.c_str() : "Ask me anything.";
+    }
+    uint32_t sc = state == 0 ? X_SMOKE
+                : (state == 2 && g_x_orb == 2) ? X_OXBLOOD
+                : (state == 2 && g_x_orb == 1) ? X_MOSS : X_ACCENT;
+    uint32_t ringCol = (state == 0) ? X_ACCENT : sc;
+
+    // Top strip: crescent, wordmark, waveform.
+    xt_crescent(g_x_scr, 18, 12, 22, X_ACCENT);
+    if (x_goldT()) {
+        xt_mono(g_x_scr, 205, 8, 18, X_ACCENT);
+        lv_obj_t *t = lv_label_create(g_x_scr);
+        lv_label_set_text(t, "XANDER");
+        lv_obj_set_style_text_color(t, lv_color_hex(X_PARCHMENT), 0);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_letter_space(t, 3, 0);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 32);
+        lv_obj_t *s = lv_label_create(g_x_scr);
+        lv_label_set_text(s, "WATCHORN");
+        lv_obj_set_style_text_color(s, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_text_font(s, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_letter_space(s, 2, 0);
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 56);
+    } else {
+        lv_obj_t *t = lv_label_create(g_x_scr);
+        lv_label_set_text(t, "XANDER");
+        lv_obj_set_style_text_color(t, lv_color_hex(X_PARCHMENT), 0);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_letter_space(t, 3, 0);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 28);
+        lv_obj_t *s = lv_label_create(g_x_scr);
+        lv_label_set_text(s, "AI ASSISTANT");
+        lv_obj_set_style_text_color(s, lv_color_hex(X_SMOKE), 0);
+        lv_obj_set_style_text_font(s, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_letter_space(s, 2, 0);
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 52);
+    }
+    xt_bars(g_x_scr, 368, 30, x_coolT() ? X_SMOKE : X_ACCENT, false);
+
+    // Ring: gold rim, glow, inner glyph; gold theme adds orbit rings.
+    if (x_goldT()) {
+        xt_orbit(g_x_scr, 205, 130, 122, 36, X_ACCENT, 130, false);
+        xt_orbit(g_x_scr, 205, 130, 98, 28, X_ACCENT, 80, true);
+    }
+    lv_obj_t *ring = lv_obj_create(g_x_scr);
     lv_obj_remove_style_all(ring);
     lv_obj_clear_flag(ring, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(ring, 38, 38);
-    lv_obj_center(ring);
+    lv_obj_set_size(ring, 88, 88);
+    lv_obj_align(ring, LV_ALIGN_TOP_MID, 0, 86);
     lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_color(ring, lv_color_hex(oc), 0);
-    lv_obj_set_style_border_opa(ring, 70, 0);
-    lv_obj_set_style_border_width(ring, 1, 0);
-    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
-    lv_obj_t *g = lv_label_create(orb);
-    // state 4 is the wink: a closed eye while the line that earned it is still
-    // on screen.  One glyph, no timer.
-    const char *glyph = (g_x_orb == 1) ? LV_SYMBOL_OK
-                      : (g_x_orb == 2) ? LV_SYMBOL_WARNING
-                      : (g_x_orb == 3) ? LV_SYMBOL_REFRESH
-                      : (g_x_orb == 4) ? LV_SYMBOL_EYE_CLOSE : LV_SYMBOL_EYE_OPEN;
-    lv_label_set_text(g, glyph);
-    lv_obj_set_style_text_color(g, lv_color_hex(oc), 0);
-    lv_obj_set_style_text_font(g, &lv_font_montserrat_18, 0);
-    lv_obj_center(g);
-    // v2.5: 96 px of screen that did nothing.  No idea what you want? He picks.
-    lv_obj_add_flag(orb, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(orb, x_orb_tap_cb, LV_EVENT_CLICKED, NULL);
-    // response caption -- a fixed 112 px window, ellipsised, so a long answer
-    // (system status is up to 168 chars) can never grow into the COMMAND button.
+    lv_obj_set_style_bg_color(ring, lv_color_hex(x_bg()), 0);
+    lv_obj_set_style_bg_opa(ring, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(ring, lv_color_hex(ringCol), 0);
+    lv_obj_set_style_border_width(ring, 2, 0);
+    lv_obj_set_style_shadow_color(ring, lv_color_hex(ringCol), 0);
+    lv_obj_set_style_shadow_width(ring, 18, 0);
+    lv_obj_set_style_shadow_opa(ring, 115, 0);
+    lv_obj_add_flag(ring, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(ring, x_orb_tap_cb, LV_EVENT_CLICKED, NULL);
+    g_x_orb_obj = ring;
+    lv_obj_t *hair = lv_obj_create(ring);
+    lv_obj_remove_style_all(hair);
+    lv_obj_clear_flag(hair, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(hair, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(hair, 70, 70);
+    lv_obj_center(hair);
+    lv_obj_set_style_radius(hair, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_color(hair, lv_color_hex(ringCol), 0);
+    lv_obj_set_style_border_opa(hair, 80, 0);
+    lv_obj_set_style_border_width(hair, 1, 0);
+    lv_obj_set_style_bg_opa(hair, LV_OPA_TRANSP, 0);
+    if (x_goldT()) xt_mono(ring, 44, 31, 26, ringCol);
+    else            lui_crown(ring, 33, 35);
+    if (x_coolT()) {
+        xt_wave(g_x_scr, 205, 183, 168, 10, 0.2f, X_ACCENT, 2, 220, false);
+        xt_wave(g_x_scr, 205, 188, 130, 6, 1.4f, X_ACCENT, 1, 130, true);
+    }
+
+    // Reply bubble: thin outline, gold left edge.
     lv_obj_t *box = lv_obj_create(g_x_scr);
     lv_obj_remove_style_all(box);
     lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(box, 312, 154);
-    lv_obj_align(box, LV_ALIGN_TOP_LEFT, 80, 58);
-    // v2.13h: this caption used to be white text floating in an invisible
-    // 112 px rectangle -- measured against the rest of the page it was the
-    // emptiest surface on the screen, and it read as a status line on bare
-    // glass.  It is now the same bubble the console draws (gradient, accent
-    // hairline, 16 radius), with a microcaps state label, so the answer reads
-    // as something he said.  Same box, same coordinates: nothing else moved.
-    lv_obj_set_style_bg_color(box, lv_color_hex(theme_fg()), 0);
-    lv_obj_set_style_bg_grad_color(box, lv_color_hex((theme_fg() & 0xFEFEFE) >> 1), 0);
+    lv_obj_set_size(box, LCD_WIDTH - 52, 92);
+    lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 198);
+    lv_obj_set_style_bg_color(box, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(box, 16, 0);
+    lv_obj_set_style_border_color(box, lv_color_hex(x_coolT() ? 0x3A4658 : 0x4A3A1E), 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_t *edge = lv_obj_create(box);
+    lv_obj_remove_style_all(edge);
+    lv_obj_clear_flag(edge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(edge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(edge, 0, 10);
+    lv_obj_set_size(edge, 4, 72);
+    lv_obj_set_style_radius(edge, 2, 0);
+    lv_obj_set_style_bg_color(edge, lv_color_hex(X_ACCENT), 0);
+    lv_obj_set_style_bg_opa(edge, LV_OPA_COVER, 0);
+    lv_obj_t *r = x_wraplbl(box, txt, g_x_hist_n ? 302 : 326, X_PARCHMENT, &lv_font_montserrat_16);
+    lv_obj_set_pos(r, 14, 8);
+    lv_obj_set_size(r, g_x_hist_n ? 302 : 326, 78);
+    lv_label_set_long_mode(r, LV_LABEL_LONG_DOT);
+    if (state == 0) lv_obj_set_style_text_opa(r, 190, 0);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(r, x_caption_cb, LV_EVENT_CLICKED, NULL);
+    g_x_resp_lbl = r;
+    if (g_x_hist_n) {
+        char hb[12]; snprintf(hb, sizeof(hb), "%d/%d", g_x_hist_view, g_x_hist_n);
+        lv_obj_t *hl = lv_label_create(box);
+        lv_label_set_text(hl, hb);
+        lv_obj_set_style_text_color(hl, lv_color_hex(X_SMOKE), 0);
+        lv_obj_set_style_text_font(hl, &lv_font_montserrat_12, 0);
+        lv_obj_align(hl, LV_ALIGN_TOP_RIGHT, -10, 6);
+    }
+
+    uint32_t line = x_coolT() ? 0x33415C : 0x5A421C;
+    lv_obj_t *chips = lv_obj_create(g_x_scr);
+    lv_obj_remove_style_all(chips);
+    lv_obj_clear_flag(chips, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(chips, LCD_WIDTH - 40, 30);
+    lv_obj_align(chips, LV_ALIGN_TOP_MID, 0, 298);
+    lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(chips, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    if (x_coolT()) {
+        xt_chip(chips, "SYSTEM", 86, line, x_quick_cb, 0);
+        xt_chip(chips, "APPS", 86, line, x_quick_cb, 1);
+        xt_chip(chips, "FILES", 86, line, x_quick_cb, 2);
+        xt_chip(chips, "INFO", 86, line, x_qa_cb, 0);
+    } else {
+        xt_chip(chips, "System", 86, line, x_quick_cb, 0);
+        xt_chip(chips, "Apps", 86, line, x_cmd_open_cb, 0);
+        xt_chip(chips, "Library", 86, line, x_qa_cb, 2);
+        xt_chip(chips, "Status", 86, line, x_quick_cb, 1);
+    }
+
+    lv_obj_t *tiles = lv_obj_create(g_x_scr);
+    lv_obj_remove_style_all(tiles);
+    lv_obj_clear_flag(tiles, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(tiles, LCD_WIDTH - 40, 70);
+    lv_obj_align(tiles, LV_ALIGN_TOP_MID, 0, 336);
+    lv_obj_set_flex_flow(tiles, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(tiles, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    uint32_t ic = x_coolT() ? 0xE8F0FF : X_ACCENT;
+    if (x_coolT()) {
+        xt_tile(tiles, "Talk", 9, line, ic, x_cmd_open_cb, 0);
+        xt_tile(tiles, "Cmds", 10, line, ic, x_cmd_open_cb, 0);
+        xt_tile(tiles, "Library", 11, line, ic, x_qa_cb, 2);
+        xt_tile(tiles, "Status", 12, line, ic, x_quick_cb, 1);
+    } else {
+        xt_tile(tiles, "Talk", 9, line, ic, x_cmd_open_cb, 0);
+        xt_tile(tiles, "Cmds", 18, line, ic, x_cmd_open_cb, 0);
+        xt_tile(tiles, "Modules", 11, line, ic, x_qa_cb, 3);
+        xt_tile(tiles, "More", 13, line, ic, x_qa_cb, 0);
+    }
+
+    lv_obj_t *cmd = lv_btn_create(g_x_scr);
+    lv_obj_remove_style_all(cmd);
+    lv_obj_clear_flag(cmd, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(cmd, LCD_WIDTH - 48, 42);
+    lv_obj_align(cmd, LV_ALIGN_TOP_MID, 0, 414);
+    lv_obj_set_style_bg_color(cmd, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_opa(cmd, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(cmd, 21, 0);
+    lv_obj_set_style_border_color(cmd, lv_color_hex(X_ACCENT), 0);
+    lv_obj_set_style_border_width(cmd, 2, 0);
+    lv_obj_set_style_shadow_color(cmd, lv_color_hex(X_ACCENT), 0);
+    lv_obj_set_style_shadow_width(cmd, 16, 0);
+    lv_obj_set_style_shadow_opa(cmd, 100, 0);
+    xt_bars(cmd, LCD_WIDTH / 2 - 24, 21, X_ACCENT, true);
+    lv_obj_add_event_cb(cmd, x_cmd_open_cb, LV_EVENT_CLICKED, NULL);
+    if (thinking) x_orb_breathe();
+    x_pager();
+}
+static void x_render_home() {
+    if (x_ext()) { x_render_home_ext(); return; }
+    x_header("XANDER", NULL);
+    const bool thinking = g_x_thinking || g_x_orb == 3;
+    const bool hist = (g_x_hist_view > 0 && g_x_hist_view <= g_x_hist_n);
+    int state = 0;                    // 0 idle, 1 thinking, 2 reply, 3 you
+    const char *txt = "";
+    if (hist) {
+        int i = g_x_hist_n - g_x_hist_view;
+        state = (g_x_hist_who[i] == 1) ? 3 : 2;
+        txt = g_x_hist[i];
+    } else if (thinking) {
+        state = 1; txt = "Thinking...";
+    } else if (g_x_last.length()) {
+        state = 2; txt = g_x_last.c_str();
+    } else {
+        txt = g_x_greet.length() ? g_x_greet.c_str() : "Ask me anything.";
+    }
+    static const char *kState[4] = { "IDLE", "THINKING", "REPLY", "YOU" };
+    // v1.1.2: Hawthorne state colours.  Smoke for IDLE, brass for THINKING and
+    // YOU, moss for a good REPLY and the oxblood seal for a failed REPLY.
+    uint32_t sc = state == 0 ? X_SMOKE
+                : (state == 2 && g_x_orb == 2) ? X_OXBLOOD
+                : (state == 2 && g_x_orb == 1) ? X_MOSS : X_ACCENT;
+
+    // Conversation card: state row + big reply text (auto-scroll if too tall).
+    lv_obj_t *box = lv_obj_create(g_x_scr);
+    lv_obj_remove_style_all(box);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(box, LCD_WIDTH - 24, 236);
+    lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 60);
+    lv_obj_set_style_bg_color(box, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_grad_color(box, lv_color_hex((X_INK & 0xFEFEFE) >> 1), 0);
     lv_obj_set_style_bg_grad_dir(box, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(box, 16, 0);
     lv_obj_set_style_border_color(box, lv_color_hex(X_ACCENT), 0);
     lv_obj_set_style_border_width(box, 1, 0);
-    lv_obj_set_style_pad_all(box, 9, 0);
-    const char *state = (g_x_orb == 1) ? "SAID"
-                      : (g_x_orb == 2) ? "PROBLEM"
-                      : (g_x_orb == 3) ? "WORKING"
-                      : (g_x_orb == 4) ? "MM-HM" : "XANDER";
-    lv_obj_t *who = lv_label_create(box);
-    lv_label_set_text(who, state);
-    lv_obj_set_style_text_color(who, lv_color_hex(X_ACCENT), 0);
-    lv_obj_set_style_text_font(who, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_letter_space(who, 2, 0);
-    lv_obj_align(who, LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_t *r = x_wraplbl(box, g_x_last.length() ? g_x_last.c_str()
-                                                   : "Your move. Ask me anything.",
-                            292, X_PARCHMENT, &lv_font_montserrat_16);
-    lv_label_set_long_mode(r, LV_LABEL_LONG_DOT);
-    lv_obj_align(r, LV_ALIGN_TOP_LEFT, 0, 20);
+    if (x_og()) {
+        lv_obj_set_style_shadow_color(box, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_shadow_width(box, 14, 0);
+        lv_obj_set_style_shadow_opa(box, 90, 0);
+    }
+    lv_obj_set_style_pad_all(box, 10, 0);
+
+    // v1.1.2: the sketch orb -- ink paper, coloured ring, glow and glyph --
+    // kept inside the new state card so the IDLE/THINKING/REPLY states remain.
+    lv_obj_t *orb = lv_obj_create(box);
+    lv_obj_remove_style_all(orb);
+    lv_obj_clear_flag(orb, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(orb, 24, 24);
+    lv_obj_set_style_radius(orb, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(orb, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_opa(orb, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(orb, lv_color_hex(sc), 0);
+    lv_obj_set_style_border_width(orb, 2, 0);
+    lv_obj_set_style_shadow_color(orb, lv_color_hex(sc), 0);
+    lv_obj_set_style_shadow_width(orb, 12, 0);
+    lv_obj_set_style_shadow_opa(orb, 110, 0);
+    g_x_orb_obj = orb;
+    lv_obj_t *ring = lv_obj_create(orb);
+    lv_obj_remove_style_all(ring);
+    lv_obj_clear_flag(ring, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(ring, 14, 14);
+    lv_obj_center(ring);
+    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_color(ring, lv_color_hex(sc), 0);
+    lv_obj_set_style_border_opa(ring, 70, 0);
+    lv_obj_set_style_border_width(ring, 1, 0);
+    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
+    const char *glyph = (g_x_orb == 1) ? LV_SYMBOL_OK
+                      : (g_x_orb == 2) ? LV_SYMBOL_WARNING
+                      : (g_x_orb == 3) ? LV_SYMBOL_REFRESH
+                      : (g_x_orb == 4) ? LV_SYMBOL_EYE_CLOSE : LV_SYMBOL_EYE_OPEN;
+    lv_obj_t *og = lv_label_create(orb);
+    lv_label_set_text(og, glyph);
+    lv_obj_set_style_text_color(og, lv_color_hex(sc), 0);
+    lv_obj_set_style_text_font(og, &lv_font_montserrat_12, 0);
+    lv_obj_center(og);
+    lv_obj_t *st = lv_label_create(box);
+    lv_label_set_text(st, kState[state]);
+    lv_obj_set_style_text_color(st, lv_color_hex(sc), 0);
+    lv_obj_set_style_text_font(st, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_letter_space(st, 2, 0);
+    lv_obj_align(st, LV_ALIGN_TOP_LEFT, 36, 6);
+    if (g_x_hist_n) {
+        char hb[12]; snprintf(hb, sizeof(hb), "%d/%d", g_x_hist_view, g_x_hist_n);
+        lv_obj_t *hl = lv_label_create(box);
+        lv_label_set_text(hl, hb);
+        lv_obj_set_style_text_color(hl, lv_color_hex(X_SMOKE), 0);
+        lv_obj_set_style_text_font(hl, &lv_font_montserrat_12, 0);
+        lv_obj_align(hl, LV_ALIGN_TOP_RIGHT, 0, 5);
+    }
+
+    lv_obj_t *clip = lv_obj_create(box);
+    lv_obj_remove_style_all(clip);
+    lv_obj_clear_flag(clip, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(clip, LCD_WIDTH - 48, 172);
+    lv_obj_align(clip, LV_ALIGN_TOP_LEFT, 0, 34);
+    // v1.1.6: OG home reply text is 22 px again, as before 1.1.5.
+    lv_obj_t *r = x_wraplbl(clip, txt, LCD_WIDTH - 48, X_PARCHMENT, &lv_font_montserrat_22);
+    lv_obj_set_pos(r, 0, 0);
+    if (state == 0) lv_obj_set_style_text_opa(r, 160, 0);
     lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(r, x_caption_cb, LV_EVENT_CLICKED, NULL);
     g_x_resp_lbl = r;
-    // v1.9: the door, not the furniture.
-    // v2.13i: the only FILLED element on the page.  It used to be an outline
-    // button of exactly the same weight as the three doors above it, which is
-    // why nothing here read as "start here".  Dark label because white on
-    // 0xFFC24B is barely legible.
-    lv_obj_t *cmd = lv_btn_create(g_x_scr);
-    lv_obj_remove_style_all(cmd);
-    lv_obj_clear_flag(cmd, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(cmd, LCD_WIDTH - 32, 56);
-    lv_obj_align(cmd, LV_ALIGN_TOP_MID, 0, 352);
-    lv_obj_set_style_bg_color(cmd, lv_color_hex(X_ACCENT), 0);
-    lv_obj_set_style_bg_opa(cmd, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(cmd, 18, 0);
-    lv_obj_set_style_shadow_color(cmd, lv_color_hex(X_ACCENT), 0);
-    lv_obj_set_style_shadow_width(cmd, 22, 0);
-    lv_obj_set_style_shadow_opa(cmd, 70, 0);
-    lv_obj_t *cl = lv_label_create(cmd);
-    lv_label_set_text(cl, LV_SYMBOL_KEYBOARD "  ASK ME SOMETHING");
-    lv_obj_set_style_text_color(cl, lv_color_hex(0x141414), 0);
-    lv_obj_set_style_text_font(cl, &lv_font_montserrat_16, 0);
-    lv_obj_center(cl);
-    lv_obj_add_event_cb(cmd, x_cmd_open_cb, LV_EVENT_CLICKED, NULL);
-    // v2.5: progress, not a grey footnote.  Two hairlines say more than three
-    // numbers did, and they are honest now that the read mask is real.
-    const int rd = x_read_count(), sv = x_vault_count();
-    // v2.15: the fourth door had no presence on the page you land on, and the
-    // purse was invisible except on the card that spends it.
-    int nights = 0;
-    for (int i = 0; i < X_NST; i++)
-        if (x_st_ends_seen(i) >= x_st_end_count(i) && x_st_end_count(i) > 0) nights++;
-    char l1[48], l2[48];
-    snprintf(l1, sizeof(l1), "READ %d/%d   NIGHTS %d/%d", rd, x_nart(), nights, X_NST);
-    snprintf(l2, sizeof(l2), "TRIALS %d/%d   BITS %ld", sv, X_NPUZ, g_xs_bits);
-    lv_obj_t *p1 = lv_label_create(g_x_scr);
-    lv_label_set_text(p1, l1);
-    lv_obj_set_style_text_color(p1, lv_color_hex(X_SMOKE), 0);
-    lv_obj_set_style_text_font(p1, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_letter_space(p1, 1, 0);
-    lv_obj_align(p1, LV_ALIGN_TOP_LEFT, 18, 222);
-    lv_obj_t *b1 = lv_bar_create(g_x_scr);
-    lv_obj_set_size(b1, 150, 4);
-    lv_obj_align(b1, LV_ALIGN_TOP_LEFT, 18, 242);
-    lv_bar_set_range(b1, 0, x_nart());
-    lv_bar_set_value(b1, rd, LV_ANIM_OFF);
-    lv_obj_set_style_radius(b1, 2, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(b1, lv_color_hex(0x242424), LV_PART_MAIN);
-    lv_obj_set_style_radius(b1, 2, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(b1, lv_color_hex(X_ACCENT), LV_PART_INDICATOR);
-    lv_obj_t *p2 = lv_label_create(g_x_scr);
-    lv_label_set_text(p2, l2);
-    lv_obj_set_style_text_color(p2, lv_color_hex(X_SMOKE), 0);
-    lv_obj_set_style_text_font(p2, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_letter_space(p2, 1, 0);
-    lv_obj_align(p2, LV_ALIGN_TOP_RIGHT, -18, 222);
-    lv_obj_t *b2 = lv_bar_create(g_x_scr);
-    lv_obj_set_size(b2, 150, 4);
-    lv_obj_align(b2, LV_ALIGN_TOP_RIGHT, -18, 242);
-    lv_bar_set_range(b2, 0, X_NPUZ);
-    lv_bar_set_value(b2, sv, LV_ANIM_OFF);
-    lv_obj_set_style_radius(b2, 2, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(b2, lv_color_hex(0x242424), LV_PART_MAIN);
-    lv_obj_set_style_radius(b2, 2, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(b2, lv_color_hex(X_ACCENT), LV_PART_INDICATOR);
-    // three doors in the band that used to be empty: this page had one way in
-    // for a layer with three destinations.
+    // Auto-scroll a long answer once (down, hold, back) -- no idle animation.
+    lv_obj_update_layout(clip);
+    int ch = lv_obj_get_height(clip), th = lv_obj_get_height(r);
+    if (th > ch) {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, r);
+        lv_anim_set_exec_cb(&a, x_reply_scroll_cb);
+        lv_anim_set_values(&a, 0, -(th - ch));
+        uint32_t dur = 700UL + (uint32_t)(th - ch) * 16UL;
+        lv_anim_set_time(&a, dur);
+        lv_anim_set_playback_delay(&a, 1200);
+        lv_anim_set_playback_time(&a, dur);
+        lv_anim_start(&a);
+    }
+
+    // Quick asks: three taps for the common ones.
     lv_obj_t *qa = lv_obj_create(g_x_scr);
     lv_obj_remove_style_all(qa);
     lv_obj_clear_flag(qa, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(qa, LCD_WIDTH - 16, 52);
-    lv_obj_align(qa, LV_ALIGN_TOP_MID, 0, 262);
-    lv_obj_set_style_pad_all(qa, 0, 0);
+    lv_obj_set_size(qa, LCD_WIDTH - 24, 48);
+    lv_obj_align(qa, LV_ALIGN_TOP_MID, 0, 302);
     lv_obj_set_flex_flow(qa, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(qa, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    // v2.14: four doors, and a fourth way in -- the stories.  94 px each leaves
-    // 6 px of flex gap inside 394, so "Library" and "Stories" both still fit at
-    // 16 pt instead of ellipsising into each other.
+    lv_obj_set_flex_align(qa, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    static const char *kQ[3] = { "Time", "Battery", "Funny" };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *b = x_cbtn(qa, kQ[i], 122, X_ACCENT, x_quick_cb, i);
+        lv_obj_set_height(b, 48);
+    }
+
+    // Doors, ASK button and pager stay as before.
+    lv_obj_t *dr = lv_obj_create(g_x_scr);
+    lv_obj_remove_style_all(dr);
+    lv_obj_clear_flag(dr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(dr, LCD_WIDTH - 16, 44);
+    lv_obj_align(dr, LV_ALIGN_TOP_MID, 0, 356);
+    lv_obj_set_flex_flow(dr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(dr, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     const int qw = (LCD_WIDTH - 16 - 18) / 4;
-    x_cbtn(qa, "Teach", qw, X_ACCENT, x_qa_cb, 0);
-    x_cbtn(qa, "Trial", qw, X_ACCENT, x_qa_cb, 1);
-    x_cbtn(qa, "Library", qw, X_ACCENT, x_qa_cb, 2);
-    x_cbtn(qa, "Stories", qw, X_ACCENT, x_qa_cb, 3);
-    if (g_x_orb == 3) x_orb_breathe();
-    // navigation: pips + an exit target (v1.7)
+    lv_obj_set_style_pad_top(dr, 0, 0);
+    lv_obj_t *d0 = x_cbtn(dr, "Teach", qw, X_ACCENT, x_qa_cb, 0); lv_obj_set_height(d0, 48);
+    lv_obj_t *d1 = x_cbtn(dr, "Trial", qw, X_ACCENT, x_qa_cb, 1); lv_obj_set_height(d1, 48);
+    lv_obj_t *d2 = x_cbtn(dr, "Library", qw, X_ACCENT, x_qa_cb, 2); lv_obj_set_height(d2, 48);
+    lv_obj_t *d3 = x_cbtn(dr, "Stories", qw, X_ACCENT, x_qa_cb, 3); lv_obj_set_height(d3, 48);
+
+    lv_obj_t *cmd = lv_btn_create(g_x_scr);
+    lv_obj_remove_style_all(cmd);
+    lv_obj_clear_flag(cmd, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(cmd, LCD_WIDTH - 32, 48);
+    lv_obj_align(cmd, LV_ALIGN_TOP_MID, 0, 406);
+    lv_obj_set_style_bg_opa(cmd, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(cmd, 18, 0);
+    lv_obj_set_style_shadow_color(cmd, lv_color_hex(X_ACCENT), 0);
+    if (x_og()) {
+        lv_obj_set_style_bg_color(cmd, lv_color_hex(X_INK), 0);
+        lv_obj_set_style_border_color(cmd, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_border_width(cmd, 2, 0);
+        lv_obj_set_style_shadow_width(cmd, 14, 0);
+        lv_obj_set_style_shadow_opa(cmd, 90, 0);
+    } else {
+        lv_obj_set_style_bg_color(cmd, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_shadow_width(cmd, 22, 0);
+        lv_obj_set_style_shadow_opa(cmd, 70, 0);
+    }
+    lv_obj_t *cl = lv_label_create(cmd);
+    lv_label_set_text(cl, LV_SYMBOL_KEYBOARD "  ASK ME SOMETHING");
+    lv_obj_set_style_text_color(cl, lv_color_hex(x_og() ? X_ACCENT : 0x141414), 0);
+    lv_obj_set_style_text_font(cl, &lv_font_montserrat_16, 0);
+    lv_obj_center(cl);
+    lv_obj_add_event_cb(cmd, x_cmd_open_cb, LV_EVENT_CLICKED, NULL);
+    if (thinking) x_orb_breathe();
     x_pager();
 }
 
@@ -11394,13 +13013,20 @@ static void x_voice_pick_cb(lv_event_t *e) {
     if (x_voice_run(i)) return;                       // an app row reboots
     g_x_last = "That one is voice only."; g_x_orb = 2; x_finish_info();
 }
-static void x_group_hdr(lv_obj_t *list, const char *txt) {
+static void x_group_hdr_col(lv_obj_t *list, const char *txt, uint32_t col) {
     lv_obj_t *l = lv_label_create(list);
     lv_label_set_text(l, txt);
-    lv_obj_set_style_text_color(l, lv_color_hex(X_SMOKE), 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(col), 0);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_letter_space(l, 2, 0);
-    lv_obj_set_style_pad_top(l, 8, 0);
+    lv_obj_set_style_pad_top(l, x_ext() ? 4 : 8, 0);
+}
+static void x_group_hdr(lv_obj_t *list, const char *txt) {
+    if (x_ext()) {
+        x_group_hdr_col(list, txt, g_x_top == 0 ? X_SMOKE : X_ACCENT);
+        return;
+    }
+    x_group_hdr_col(list, txt, x_og() ? X_ACCENT : X_SMOKE);
 }
 static void x_render_console() {
     x_header("XANDER", g_x_voice_show ? "what the mic accepts" : "type, tap, or say");
@@ -11412,13 +13038,29 @@ static void x_render_console() {
     lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(box, LCD_WIDTH - 30, 84);
     lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 52);
-    lv_obj_set_style_bg_color(box, lv_color_hex(theme_fg()), 0);
-    lv_obj_set_style_bg_grad_color(box, lv_color_hex((theme_fg() & 0xFEFEFE) >> 1), 0);
+    lv_obj_set_style_bg_color(box, lv_color_hex(X_INK), 0);
+    lv_obj_set_style_bg_grad_color(box, lv_color_hex((X_INK & 0xFEFEFE) >> 1), 0);
     lv_obj_set_style_bg_grad_dir(box, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(box, 14, 0);
-    lv_obj_set_style_border_color(box, lv_color_hex(X_ACCENT), 0);
+    lv_obj_set_style_border_color(box, lv_color_hex(x_ext() ? (x_coolT() ? 0x3A4658 : 0x4A3A1E) : X_ACCENT), 0);
     lv_obj_set_style_border_width(box, 1, 0);
+    if (x_ext()) {
+        lv_obj_t *edge = lv_obj_create(box);
+        lv_obj_remove_style_all(edge);
+        lv_obj_clear_flag(edge, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(edge, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(edge, 0, 10);
+        lv_obj_set_size(edge, 4, 64);
+        lv_obj_set_style_radius(edge, 2, 0);
+        lv_obj_set_style_bg_color(edge, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_bg_opa(edge, LV_OPA_COVER, 0);
+    }
+    if (x_og()) {
+        lv_obj_set_style_shadow_color(box, lv_color_hex(X_ACCENT), 0);
+        lv_obj_set_style_shadow_width(box, 14, 0);
+        lv_obj_set_style_shadow_opa(box, 90, 0);
+    }
     lv_obj_set_style_pad_all(box, 10, 0);
     lv_obj_t *who = lv_label_create(box);
     lv_label_set_text(who, g_x_echo.length() ? "YOU  ->  XANDER" : "XANDER");
@@ -11448,23 +13090,35 @@ static void x_render_console() {
         lv_textarea_set_placeholder_text(ta, "e.g. give me a puzzle");
         lv_obj_set_width(ta, LCD_WIDTH - 176);
         lv_obj_set_style_text_font(ta, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_bg_color(ta, lv_color_hex(X_INK), 0);
+        lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(ta, lv_color_hex(X_SMOKE), 0);
+        lv_obj_set_style_border_width(ta, 1, 0);
+        lv_obj_set_style_radius(ta, 12, 0);
+        lv_obj_set_style_text_color(ta, lv_color_hex(X_PARCHMENT), 0);
+        lv_obj_set_style_text_color(ta, lv_color_hex(X_SMOKE),
+                                    LV_PART_TEXTAREA_PLACEHOLDER);
         lv_obj_align(ta, LV_ALIGN_TOP_LEFT, 20, 82);
         g_x_ta = ta;
         // v1.8: the keyboard is a toggle, not furniture.  It used to eat 196 of
         // 502 px all the time, leaving ~3 commands visible on a screen where
         // typing is the rare path -- voice and the chips are the normal ones.
-        lv_obj_t *kbt = x_cbtn(g_x_scr, LV_SYMBOL_KEYBOARD, 52, theme_accent(), x_kb_toggle_cb, 0);
+        lv_obj_t *kbt = x_cbtn(g_x_scr, LV_SYMBOL_KEYBOARD, 52, X_ACCENT, x_kb_toggle_cb, 0);
         lv_obj_set_style_bg_opa(kbt, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(kbt, 0, 0);
         lv_obj_set_style_text_color(lv_obj_get_child(kbt, 0),
-                                    lv_color_hex(g_x_kb ? theme_primary() : X_SMOKE), 0);
+                                    lv_color_hex(g_x_kb ? X_ACCENT : X_SMOKE), 0);
         lv_obj_align(kbt, LV_ALIGN_TOP_RIGHT, -92, 80);
         // Filled, not outlined: RUN is the primary action on this screen and
         // should not look like the outlined COMMAND button on the home page.
-        lv_obj_t *run = x_cbtn(g_x_scr, LV_SYMBOL_PLAY, 64, theme_primary(), x_run_cb, 0);
-        lv_obj_set_style_bg_color(run, lv_color_hex(theme_primary()), 0);
-        lv_obj_set_style_border_width(run, 0, 0);
-        lv_obj_set_style_text_color(lv_obj_get_child(run, 0), lv_color_hex(0x000000), 0);
+        lv_obj_t *run = x_cbtn(g_x_scr, LV_SYMBOL_PLAY, 64, X_ACCENT, x_run_cb, 0);
+        if (x_og()) {
+            lv_obj_set_style_text_color(lv_obj_get_child(run, 0), lv_color_hex(X_ACCENT), 0);
+        } else {
+            lv_obj_set_style_bg_color(run, lv_color_hex(X_ACCENT), 0);
+            lv_obj_set_style_border_width(run, 0, 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(run, 0), lv_color_hex(0x000000), 0);
+        }
         lv_obj_align(run, LV_ALIGN_TOP_RIGHT, -20, 80);
     }
 
@@ -11484,28 +13138,28 @@ static void x_render_console() {
     if (g_x_sugg_n) {
         x_group_hdr(list, "DID YOU MEAN");
         for (int i = 0; i < g_x_sugg_n; i++)
-            x_row_btn(list, g_x_sugg[i].label.c_str(), theme_accent(), x_sugg_cb, (intptr_t)i);
+            x_row_btn(list, g_x_sugg[i].label.c_str(), X_ACCENT, x_sugg_cb, (intptr_t)i);
     }
 
     if (g_x_voice_show) {
         x_group_hdr(list, "SAY ONE OF THESE");
         for (int i = 0; i < x_voice_count(); i++) {
             if (!x_voice_tappable(i)) continue;       // wake gate + slot swap stay voice-only
-            x_row_btn(list, x_cap(x_voice_label(i)).c_str(), theme_primary(),
+            x_row_btn(list, x_cap(x_voice_label(i)).c_str(), X_ACCENT,
                       x_voice_pick_cb, (intptr_t)i);
         }
     } else {
         x_group_hdr(list, "SHORTCUTS");
         for (int i = 0; i < X_NTMPL; i++)
-            x_row_btn(list, kTmpl[i].label, theme_accent(), x_chip_cb, (intptr_t)i);
+            x_row_btn(list, kTmpl[i].label, X_ACCENT, x_chip_cb, (intptr_t)i);
         x_group_hdr(list, "COMMANDS");
         for (int i = 0; i < X_NCHIP; i++)
-            x_row_btn(list, kChips[i].label, theme_primary(), x_chip_cb, (intptr_t)(2000 + i));
+            x_row_btn(list, kChips[i].label, X_ACCENT, x_chip_cb, (intptr_t)(2000 + i));
         if (g_app_count) x_group_hdr(list, "APPS");
         int nApp = g_app_count < 12 ? g_app_count : 12;
         for (int j = 0; j < nApp; j++) {
             String lbl = String(LV_SYMBOL_PLAY "  Launch ") + g_apps[j].name;
-            x_row_btn(list, lbl.c_str(), theme_primary(), x_chip_cb, (intptr_t)(1000 + j));
+            x_row_btn(list, lbl.c_str(), X_ACCENT, x_chip_cb, (intptr_t)(1000 + j));
         }
     }
 
@@ -11525,11 +13179,36 @@ static void x_render_console() {
 // ---- view: PUZZLES ---------------------------------------------------------
 static void x_render_puzzles() {
     if (g_x_puz_view == 0) {
+        if (x_ext()) {
+            xt_hero_header("THE GAMES", "16 TITLES - NONE REPEATED", x_coolT() ? 1 : 3, 18);
+            int ly = x_coolT() ? 124 : 150;
+            lv_obj_t *list = x_list(ly, x_coolT() ? (LCD_HEIGHT - ly - 46) : 258);
+            if (x_coolT()) x_group_hdr(list, "PICK A GAME");
+            static const uint32_t gc[5] = { 0x22D3FF, 0x6D84A8, 0x9B6CFF, 0x5B8CFF, 0x2FA8D8 };
+            static const uint32_t gi[5] = { 0x5FE4FF, 0xA9C2E8, 0xC7A8FF, 0x7FA6FF, 0x5FD4FF };
+            for (int i = 0; i < X_NPCAT; i++) {
+                char lbl[32];
+                snprintf(lbl, sizeof(lbl), "%s", x_cap(X_PCATS[i]).c_str());
+                int ic = i < 5 ? i : i % 5;
+                if (x_coolT()) {
+                    uint32_t col = gc[ic];
+                    xt_row(list, lbl, col, ic, i < 5 ? i : -1, gi[ic],
+                           i == 0 ? col : X_SMOKE, i == 0, i == 0, false,
+                           x_puz_cat_cb, (intptr_t)i);
+                } else {
+                    xt_row(list, lbl, i == 0 ? X_ACCENT : 0x5A421C, ic, -1,
+                           X_ACCENT, X_ACCENT, i == 0, i == 0, true,
+                           x_puz_cat_cb, (intptr_t)i);
+                }
+            }
+            x_pager();
+            return;
+        }
         x_header("THE GAMES", "16 trials - none repeated");
         lv_obj_t *list = x_list(72, LCD_HEIGHT - 130);
         x_group_hdr(list, "PICK A DOOR");
         for (int i = 0; i < X_NPCAT; i++)
-            x_row_btn(list, x_cap(X_PCATS[i]).c_str(), theme_accent(), x_puz_cat_cb, (intptr_t)i);
+            x_row_btn(list, x_cap(X_PCATS[i]).c_str(), X_ACCENT, x_puz_cat_cb, (intptr_t)i);
         x_pager();
         return;
     }
@@ -11554,7 +13233,7 @@ static void x_render_puzzles() {
         lv_obj_clear_flag(d, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_size(d, 10, 10);
         lv_obj_set_style_radius(d, 5, 0);
-        lv_obj_set_style_bg_color(d, lv_color_hex(k < p.difficulty ? X_ACCENT : 0x2E2E2E), 0);
+        lv_obj_set_style_bg_color(d, lv_color_hex(k < p.difficulty ? X_ACCENT : X_DIM), 0);
         lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
     }
     if (p.difficulty >= 6) {
@@ -11572,13 +13251,13 @@ static void x_render_puzzles() {
         // Answer paints the true door green: the right option is written under
         // the question (and again in the "Answer:" line below the doors).
         const bool isright = (c == (int)kPuzOpts[g_x_puz_id].right);
-        const uint32_t bord = (g_x_puz_reveal && isright) ? X_MOSS : theme_accent();
+        const uint32_t bord = (g_x_puz_reveal && isright) ? X_MOSS : X_ACCENT;
         x_opt_btn(list, tag, kPuzOpts[g_x_puz_id].o[c], bord,
                   x_puz_pick_cb, (intptr_t)(g_x_puz_id * 4 + c));
     }
     if (g_x_puz_hint) {
         lv_obj_t *h = x_wraplbl(list, (String("Hint: ") + x_hint_text(p)).c_str(),
-                                LCD_WIDTH - 54, theme_accent(), &lv_font_montserrat_16);
+                                LCD_WIDTH - 54, X_ACCENT, &lv_font_montserrat_16);
         (void)h;
     }
     if (g_x_puz_reveal) {
@@ -11591,10 +13270,10 @@ static void x_render_puzzles() {
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
         lv_obj_set_style_pad_column(row, 8, 0);
         x_cbtn(row, "I got it", (LCD_WIDTH - 70) / 2, X_MOSS, x_puz_got_cb, 1);
-        x_cbtn(row, "Missed it", (LCD_WIDTH - 70) / 2, theme_danger(), x_puz_got_cb, 0);
+        x_cbtn(row, "Missed it", (LCD_WIDTH - 70) / 2, X_OXBLOOD, x_puz_got_cb, 0);
     }
     if (g_x_last.length()) {
-        lv_obj_t *m = x_wraplbl(list, g_x_last.c_str(), LCD_WIDTH - 54, theme_primary(),
+        lv_obj_t *m = x_wraplbl(list, g_x_last.c_str(), LCD_WIDTH - 54, X_ACCENT,
                                 &lv_font_montserrat_14);
         (void)m;
     }
@@ -11606,10 +13285,10 @@ static void x_render_puzzles() {
     lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(bar, 6, 0);
     int bw = (LCD_WIDTH - 20 - 24) / 4;
-    x_cbtn(bar, g_x_puz_reveal ? "Hide" : "Answer", bw, theme_primary(), x_puz_think_cb, 0);
-    x_cbtn(bar, "Hint 5", bw, theme_accent(), x_puz_hint_cb, 0);
+    x_cbtn(bar, g_x_puz_reveal ? "Hide" : "Answer", bw, X_ACCENT, x_puz_think_cb, 0);
+    x_cbtn(bar, "Hint 5", bw, X_ACCENT, x_puz_hint_cb, 0);
     x_cbtn(bar, "Type", bw, X_ACCENT, x_puz_type_cb, 0);
-    x_cbtn(bar, "Next", bw, theme_primary(), x_puz_next_cb, 0);
+    x_cbtn(bar, "Next", bw, X_ACCENT, x_puz_next_cb, 0);
     char sf[80];
     snprintf(sf, sizeof(sf), "Solved %ld  Streak %ld  Best %ld  Bits %ld", g_xs_solved, g_xs_streak, g_xs_best, g_xs_bits);
     lv_obj_t *st = lv_label_create(g_x_scr);
@@ -11628,6 +13307,49 @@ static int x_cat_count(const char *key) {
 }
 static void x_render_knowledge() {
     if (g_x_kn_view == 0) {
+        if (x_ext()) {
+            char sub[48];
+            snprintf(sub, sizeof(sub), "%d VOLUMES - %d READ", x_nart(), x_read_count());
+            xt_hero_header("LIBRARY", sub, x_coolT() ? 2 : 4, 19);
+            int ly = x_coolT() ? 124 : 150;
+            lv_obj_t *list = x_list(ly, LCD_HEIGHT - ly - 46);
+            static const uint32_t lc[6] = { 0xFFC86B, 0xFFD8A0, 0xFFB65A, 0xE8C58A, 0xFFCE7A, 0xD9A45B };
+            if (g_x_kn_last >= 0 && g_x_kn_last < x_nart()) {
+                char cl[80];
+                snprintf(cl, sizeof(cl), "Continue: %s", x_art(g_x_kn_last).title);
+                x_group_hdr(list, "BOOKMARK");
+                xt_row(list, cl, X_ACCENT, 8, -1, X_ACCENT, X_ACCENT,
+                       true, true, x_goldT(), x_kn_resume_cb, (intptr_t)g_x_kn_last);
+            }
+            x_group_hdr(list, "SHELVES");
+            for (int i = 0; i < X_NKCAT; i++) {
+                const int n = x_cat_count(X_KCATS[i]);
+                if (!n) continue;
+                char lbl[64];
+                const int rc = x_cat_read(X_KCATS[i]);
+                if (rc) snprintf(lbl, sizeof(lbl), "%s  (%d)   %d read",
+                                 x_cap(X_KCATS[i]).c_str(), n, rc);
+                else   snprintf(lbl, sizeof(lbl), "%s  (%d)",
+                                 x_cap(X_KCATS[i]).c_str(), n);
+                int ic = xt_lib_icon(X_KCATS[i]);
+                if (x_coolT()) {
+                    uint32_t col = lc[i % 6];
+                    xt_row(list, lbl, col, ic, -1, col, col, false, false, false,
+                           x_kn_cat_cb, (intptr_t)i);
+                } else {
+                    xt_row(list, lbl, 0x5A421C, ic, -1, X_ACCENT, X_ACCENT,
+                           false, false, true, x_kn_cat_cb, (intptr_t)i);
+                }
+            }
+            if (x_coolT())
+                xt_row(list, "Search the stacks", lc[0], 11, -1, lc[0], lc[0],
+                       false, false, false, x_kn_search_cb, 0);
+            else
+                xt_row(list, "Search the stacks", 0x5A421C, 11, -1, X_ACCENT, X_ACCENT,
+                       false, false, true, x_kn_search_cb, 0);
+            x_pager();
+            return;
+        }
         char sub[48];
         snprintf(sub, sizeof(sub), "%d volumes - %d read", x_nart(), x_read_count());
         x_header("LIBRARY", sub);
@@ -11636,7 +13358,7 @@ static void x_render_knowledge() {
             char cl[80];
             snprintf(cl, sizeof(cl), "Continue: %s", x_art(g_x_kn_last).title);
             x_group_hdr(list, "BOOKMARK");
-            x_row_btn(list, cl, X_MOSS, x_kn_resume_cb, (intptr_t)g_x_kn_last);
+            x_row_btn(list, cl, x_og() ? X_COOL : X_MOSS, x_kn_resume_cb, (intptr_t)g_x_kn_last);
         }
         x_group_hdr(list, "SHELVES");
         for (int i = 0; i < X_NKCAT; i++) {
@@ -11648,7 +13370,7 @@ static void x_render_knowledge() {
                             x_cap(X_KCATS[i]).c_str(), n, r);
             else   snprintf(lbl, sizeof(lbl), "%s  (%d)",
                             x_cap(X_KCATS[i]).c_str(), n);
-            x_row_btn(list, lbl, theme_accent(), x_kn_cat_cb, (intptr_t)i);
+            x_row_btn(list, lbl, X_ACCENT, x_kn_cat_cb, (intptr_t)i);
         }
         x_row_btn(list, "Search the stacks", X_ACCENT, x_kn_search_cb, 0);
         x_pager();
@@ -11677,10 +13399,10 @@ static void x_render_knowledge() {
         for (int k = 0; k < n; k++) {
             const int i = idx[k];
             // An unread spine keeps the accent hairline; a read one goes quiet.
-            x_row_btn(list, x_art(i).title, x_read_bit(i) ? 0x3A3A3A : theme_accent(),
+            x_row_btn(list, x_art(i).title, x_read_bit(i) ? X_SMOKE : X_ACCENT,
                       x_kn_art_cb, (intptr_t)i);
         }
-        lv_obj_t *kback = x_cbtn(g_x_scr, LV_SYMBOL_LEFT "  shelves", 150, theme_primary(), x_kn_back_cb, 0);
+        lv_obj_t *kback = x_cbtn(g_x_scr, LV_SYMBOL_LEFT "  shelves", 150, X_ACCENT, x_kn_back_cb, 0);
         lv_obj_align(kback, LV_ALIGN_BOTTOM_MID, 0, -10);
         return;
     }
@@ -11697,10 +13419,10 @@ static void x_render_knowledge() {
     lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(bar, 8, 0);
     const int bw3 = (LCD_WIDTH - 20 - 16) / 3;
-    x_cbtn(bar, LV_SYMBOL_LEFT "  Back", bw3, theme_primary(), x_kn_back_cb, 0);
+    x_cbtn(bar, LV_SYMBOL_LEFT "  Back", bw3, X_ACCENT, x_kn_back_cb, 0);
     x_cbtn(bar, x_read_bit(g_x_kn_art) ? "Unread" : "Read it", bw3,
-           theme_accent(), x_kn_toggle_cb, 0);
-    x_cbtn(bar, g_x_kn_more ? "Less" : "More", bw3, theme_accent(), x_kn_more_cb, 0);
+           X_ACCENT, x_kn_toggle_cb, 0);
+    x_cbtn(bar, g_x_kn_more ? "Less" : "More", bw3, X_ACCENT, x_kn_more_cb, 0);
 }
 
 // ---- render dispatch -------------------------------------------------------
@@ -11722,7 +13444,8 @@ static void x_build_into(lv_obj_t *scr) {
 }
 static lv_obj_t *x_new_screen() {
     lv_obj_t *s = lv_obj_create(NULL);
-    lv_obj_set_style_bg_color(s, lv_color_hex(theme_bg()), 0);
+    // v1.1.1: Xander's own warm ink ground, whatever launcher theme is active.
+    lv_obj_set_style_bg_color(s, lv_color_hex(x_bg()), 0);
     lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s, 0, 0);
     lv_obj_set_style_border_width(s, 0, 0);
@@ -11841,6 +13564,8 @@ static void x_do(int intent) {
     case XI_GPS_OFF:  g_x_gps = false; g_x_last = "GPS off."; g_x_orb = 1; x_finish_info(); return;
     case XI_BEACON_ON:  g_x_beacon = true;  g_x_last = "Beacon marked on (virtual until hardware is fitted)."; g_x_orb = 1; x_finish_info(); return;
     case XI_BEACON_OFF: g_x_beacon = false; g_x_last = "Beacon off."; g_x_orb = 1; x_finish_info(); return;
+    case XI_JOKE:
+        g_x_last = xrand(X_R_JOKE, X_NBANK(X_R_JOKE)); g_x_orb = 1; x_finish_info(); return;
     case XI_SHOW_BATTERY: {
         if (g_batt_pct < 0) g_x_last = "I cannot read the battery right now.";
         else { char b[64]; snprintf(b, sizeof(b), "Battery at %d%%%s.", g_batt_pct,
@@ -12028,6 +13753,7 @@ static void x_do(int intent) {
 }
 static void x_process(String raw) {
     String in = raw; in.toLowerCase(); in.trim();
+    g_x_ask = raw; g_x_ask.trim(); if (g_x_ask.length() > 60) g_x_ask.remove(60);
     if (in.length() == 0) { x_sugg_clear(); g_x_last = x_miss_line(); g_x_orb = 2; x_finish_info(); return; }
 
     String t[12]; int n = x_norm_tokens(in, t, 12);
@@ -12081,9 +13807,11 @@ static void xander_enter() {
     current_screen  = SCREEN_FACE;   // exit always returns to the watch face
     g_x_top = 1; g_x_console = false; g_x_orb = 0; g_x_voice_show = false; g_x_kb = true;
     g_x_puz_view = 0; g_x_kn_view = 0; g_x_kn_cat = "";
+    g_x_thinking = false; g_x_qat = 0; g_x_hist_view = 0; g_x_ask = "";
+    g_x_goto_settings = false;   // v1.0.10: a face swipe-up always lands on home
     x_nick_pick();
-    g_x_last     = x_greet_line();
-    g_x_greet    = g_x_last;      // v2.15: only this line is ever refreshed
+    g_x_greet    = x_greet_line();   // idle line, shown until the first reply
+    g_x_last     = "";
     g_x_greet_ms = millis();
     g_x_echo = "";
     // The real build happens in loop() -> xander_service().  This keeps us out
@@ -12094,6 +13822,7 @@ static void xander_enter() {
 }
 static void xander_exit() {
     g_xander_active = false;
+    g_x_thinking = false; g_x_qat = 0;
     g_x_action = XA_EXIT;            // rebuild launcher + fade to face in loop()
     USBSerial.println("[XANDER] exit requested");
 }
@@ -12160,12 +13889,16 @@ static void xander_service() {
             if (!g_x_read_ms) g_x_read_ms = millis();
             if (millis() - g_x_read_ms < X_READ_HOLD_MS) lastTouchMs = millis();
         } else g_x_read_ms = 0;
-        if (g_x_top == 1 && !g_x_console && g_x_greet.length() &&
-            g_x_last == g_x_greet && millis() - g_x_greet_ms >= 60000UL) {
+        if (g_x_top == 1 && !g_x_console && !g_x_last.length() && !g_x_thinking &&
+            g_x_greet.length() && millis() - g_x_greet_ms >= 60000UL) {
             g_x_greet_ms = millis();
             g_x_greet    = x_greet_line();
-            g_x_last     = g_x_greet;
             if (g_x_resp_lbl) lv_label_set_text(g_x_resp_lbl, g_x_greet.c_str());
+        }
+        // v7.4: a quick ask shows THINKING for 650 ms, then runs its command.
+        if (g_x_thinking && g_x_qat && (int32_t)(millis() - g_x_qat) >= 0) {
+            g_x_qat = 0; g_x_thinking = false;
+            x_do(g_x_qintent);
         }
     }
     if (g_x_action == XA_NONE) return;
@@ -12215,7 +13948,20 @@ static void xander_service() {
 static void xander_handle_swipe(SwipeEvent ev) {
     if (!g_xander_active) return;
     if (g_x_console) { if (ev == SWIPE_DOWN) x_back(); return; }
-    if (ev == SWIPE_DOWN) { xander_exit(); return; }
+    if (g_x_top == 1) {
+        // v7.4: home is the conversation.  Up/Down step through the last five
+        // messages.  Down on the newest message (or Up with no older one) keeps
+        // the old exit / page behaviour.
+        if (ev == SWIPE_UP) {
+            if (g_x_hist_view < g_x_hist_n) { g_x_hist_view++; x_render(); }
+            return;
+        }
+        if (ev == SWIPE_DOWN) {
+            if (g_x_hist_view > 0) { g_x_hist_view--; x_render(); }
+            else xander_exit();
+            return;
+        }
+    } else if (ev == SWIPE_DOWN) { xander_exit(); return; }
     if (ev == SWIPE_LEFT || ev == SWIPE_RIGHT) {
         // first pop any open sub-view before moving the top-level ring
         if (x_back()) return;
@@ -12234,12 +13980,16 @@ static void xander_handle_swipe(SwipeEvent ev) {
 
 // ---- Settings -> Xander subview --------------------------------------------
 static lv_obj_t *g_xset_scr = nullptr;
-static void xset_back_cb(lv_event_t *) {
-    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
-    lv_scr_load_anim(screens[SCREEN_SETTINGS], LV_SCR_LOAD_ANIM_FADE_ON,
-                     SCREEN_SWITCH_ANIM_MS, 0, true);
+// v1.1.1: the single exit from Xander Settings (back pill/row or right swipe).
+static void xset_leave() {
     current_screen = SCREEN_SETTINGS;
     g_xset_scr = nullptr;
+    lv_scr_load_anim(screens[SCREEN_SETTINGS], LV_SCR_LOAD_ANIM_FADE_ON,
+                     SCREEN_SWITCH_ANIM_MS, 0, true);
+}
+static void xset_back_cb(lv_event_t *) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    xset_leave();
 }
 static void xset_voice_cb(lv_event_t *e) {
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
@@ -12290,15 +14040,32 @@ static void xset_charm_cb(lv_event_t *e) {
     g_x_charm = (int)lv_dropdown_get_selected(lv_event_get_target(e));
     x_settings_save();
 }
+static void xset_theme_cb(lv_event_t *e) {
+    if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    int v = (int)lv_dropdown_get_selected(lv_event_get_target(e));
+    if (v < 0 || v > 2) v = 0;
+    g_x_theme = v;
+    x_settings_save();
+    show_xander_settings();
+}
 static void xset_wifi_cb(lv_event_t *e) {
     (void)e;
     if (millis() - lastSwipeMs < CLICK_AFTER_SWIPE_MS) return;
+    // v1.1.1: put the regular Settings screen back before opening WiFi.
+    // WiFi returns to screens[SCREEN_SETTINGS]; the old Xander Setup screen
+    // must not stay referenced as current, or Settings swipes would be read
+    // as Xander Setup swipes.
+    lv_obj_t *old = g_xset_scr;
+    g_xset_scr = nullptr;
+    current_screen = SCREEN_SETTINGS;
+    if (screens[SCREEN_SETTINGS]) lv_scr_load(screens[SCREEN_SETTINGS]);
+    if (old) lv_obj_del(old);
     wifi_screen_open(SCREEN_SETTINGS);
 }
 static void show_xander_settings() {
     x_stats_load();
     g_xset_scr = lv_obj_create(NULL);
-    lv_obj_set_style_bg_color(g_xset_scr, lv_color_hex(theme_bg()), 0);
+    lv_obj_set_style_bg_color(g_xset_scr, lv_color_hex(x_bg()), 0);
     lv_obj_set_style_bg_opa(g_xset_scr, LV_OPA_COVER, 0);
     lv_obj_clear_flag(g_xset_scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *h1 = lv_label_create(g_xset_scr);
@@ -12312,15 +14079,25 @@ static void show_xander_settings() {
     lv_obj_set_style_text_font(h2, &lv_font_montserrat_12, 0);
     lv_obj_align(h2, LV_ALIGN_TOP_LEFT, 24, 58);
     lv_obj_t *list = lv_obj_create(g_xset_scr);
+    // v1.1.1: a vertical drag here scrolls the Xander Settings list and stays
+    // on this screen (it used to be read as a swipe and leave Xander Settings).
+    lv_obj_add_flag(list, LV_OBJ_FLAG_USER_1);
     lv_obj_set_size(list, LCD_WIDTH - 30, LCD_HEIGHT - 100);
     lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 88);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_pad_all(list, 6, 0);
     lv_obj_set_style_pad_row(list, 10, 0);
+    lv_obj_set_style_pad_right(list, 2, 0);
+    // v1.1.2: the same brass hairline scrollbar as the other Xander lists.
+    lv_obj_set_style_width(list, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(list, 2, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(list, lv_color_hex(X_COOL), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(list, LV_OPA_70, LV_PART_SCROLLBAR);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
     // v1.9: a dossier, not a spreadsheet.  g_xs_hints was counted and saved for
     // months without ever being shown; the vault count and the bits are new.
     char sb[160];
@@ -12330,23 +14107,25 @@ static void show_xander_settings() {
              g_xs_best, g_xs_hard, g_xs_bits, g_xs_shen);
     lv_obj_t *stat = lv_label_create(list);
     lv_label_set_text(stat, sb);
-    lv_obj_set_style_text_color(stat, lv_color_hex(theme_primary()), 0);
+    lv_obj_set_style_text_color(stat, lv_color_hex(X_ACCENT), 0);
     lv_obj_set_style_text_font(stat, &lv_font_montserrat_14, 0);
+    card_dropdown(list, "Theme", "OG / Image 2 / Image 1",
+                  "Ink & Brass (OG)\nMoonlit Blue (Image 2)\nWatchorn Gold (Image 1)", g_x_theme, xset_theme_cb);
     card_action(list, "Test Microphone", "1 s level check, result on serial",
-                LV_SYMBOL_AUDIO "  Test", theme_primary(), xset_mictest_cb);
+                LV_SYMBOL_AUDIO "  Test", X_ACCENT, xset_mictest_cb);
     card_toggle(list, "BOOT to Talk", "press BOOT to open the mic", g_x_bootmic, xset_bootmic_cb);
     card_toggle(list, "Voice Response", "spoken replies (v1.5)", g_x_voice, xset_voice_cb);
     card_toggle(list, "Always-On Xander", "wake-word listening (v1.5)", g_x_alwayson, xset_aon_cb);
     card_dropdown(list, "Charm", "how much Xander you get",
                   "Dry\nCharming\nFull Xander", g_x_charm, xset_charm_cb);
     card_action(list, "Join a network", "scan, password, sync time",
-                LV_SYMBOL_WIFI "  Open", theme_primary(), xset_wifi_cb);
+                LV_SYMBOL_WIFI "  Open", X_ACCENT, xset_wifi_cb);
     card_dropdown(list, "Battery Limit", "pause always-on below",
                   "20%\n30%\n40%\nNever", g_x_battlim, xset_blim_cb);
     card_action(list, "Reset Puzzle Stats", "clears all counters",
-                LV_SYMBOL_TRASH "  Reset", theme_danger(), xset_reset_cb);
+                LV_SYMBOL_TRASH "  Reset", X_OXBLOOD, xset_reset_cb);
     card_action(list, "Back", "return to settings",
-                LV_SYMBOL_LEFT "  Back", theme_primary(), xset_back_cb);
+                LV_SYMBOL_LEFT "  Back", X_ACCENT, xset_back_cb);
     lv_scr_load_anim(g_xset_scr, LV_SCR_LOAD_ANIM_FADE_ON, SCREEN_SWITCH_ANIM_MS, 0, false);
 }
 
@@ -17514,7 +19293,7 @@ static void upd_build_home(lv_obj_t *card) {
     lv_obj_set_style_bg_grad_dir(hero, LV_GRAD_DIR_HOR, 0);
     lv_obj_set_style_bg_color(hero, lv_color_hex(0x14262A), LV_STATE_PRESSED);
     lv_obj_add_event_cb(hero, upd_hero_cb, LV_EVENT_CLICKED, NULL);
-    upd_mk_label(hero, LV_SYMBOL_REFRESH, &lv_font_montserrat_22, theme_accent(), 16, 26);
+    upd_mk_label(hero, LV_SYMBOL_REFRESH, &lv_font_montserrat_20, theme_accent(), 16, 26);
     g_upd_state_lbl = upd_mk_label(hero, "Update Centre", &lv_font_montserrat_18, 0xFFFFFF, 66, 15);
     g_upd_sub_s = upd_mk_label(hero, "", &lv_font_montserrat_12, 0xB0C4CC, 66, 45);
     lv_obj_set_width(g_upd_sub_s, 238);
@@ -17626,7 +19405,7 @@ static void upd_build_detail(lv_obj_t *card) {
     lv_obj_t *il = lv_label_create(ib);
     lv_label_set_text(il, LV_SYMBOL_DOWNLOAD);
     lv_obj_set_style_text_color(il, lv_color_hex(0xC8A0FF), 0);
-    lv_obj_set_style_text_font(il, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_font(il, &lv_font_montserrat_20, 0);
     lv_obj_center(il);
     g_upd_dt_name = upd_mk_label(osc, "DualCore", &lv_font_montserrat_18, 0xFFFFFF, 84, 13);
     g_upd_dt_pill = upd_mk_box(osc, 84, 40, 92, 22, 0x143A24, 0, 11);
@@ -17952,6 +19731,7 @@ void setup() {
     // very first paint uses the right theme + launcher style.
     theme_load_from_nvs();
     launcher_style_load_from_nvs();
+    x_stats_load();
     // v1.6: power settings must exist before build_screen_settings() seeds the
     // profile / timeout / night rows (pm_init() arms the runtime later, once
     // the panel and PMU are up).
@@ -18266,7 +20046,7 @@ static void wb_show_hint(const char *to) {
     lv_obj_t *question = lv_label_create(card);
     lv_label_set_text(question, q);
     lv_obj_set_style_text_color(question, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(question, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_font(question, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_align(question, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(question, LCD_WIDTH - 130);
     lv_obj_align(question, LV_ALIGN_TOP_MID, 0, 40);
@@ -18301,6 +20081,34 @@ static void wb_show_hint(const char *to) {
 // ============================================================================
 //  LOOP
 // ============================================================================
+// v1.1.6: Settings-family screen check (used by my_touchpad_read above).
+static bool settings_context_active() {
+    if (g_xander_active || g_ws_open || g_notif_open) return false;
+    if (g_xset_scr || g_dev_screen || g_wp_picker_screen) return true;
+    return current_screen == SCREEN_SETTINGS || current_screen == SCREEN_FACES ||
+           current_screen == SCREEN_PHOTOS;
+}
+static bool settings_swipe_ok(bool horiz, int32_t dx, int32_t dy, bool on_list) {
+    if (current_screen != SCREEN_SETTINGS) return false;   // sub-screens: pill only
+    if (!horiz) return false;                              // vertical = scroll
+    if (!on_list) return true;
+    // Started on the scroll list: only a clear sideways drag counts.  A
+    // scroll with sideways drift has |dy| close to |dx| and stays a scroll.
+    int32_t ax = abs(dx), ay = abs(dy);
+    return ax > SWIPE_THRESHOLD_PX && ax >= ay * 2;
+}
+
+// v7.2: leave the Developer / Wallpaper / Xander Setup sub-screens.
+static void settings_sub_close() {
+    g_dev_screen = nullptr;
+    g_wp_picker_screen = nullptr;
+    settings_wp_grid = nullptr;
+    g_xset_scr = nullptr;
+    current_screen = SCREEN_SETTINGS;
+    lv_scr_load_anim(screens[SCREEN_SETTINGS], LV_SCR_LOAD_ANIM_FADE_ON,
+                     SCREEN_SWITCH_ANIM_MS, 0, true);
+}
+
 void loop() {
     // LVGL tick -- skipped when LV_TICK_CUSTOM == 1 (our lv_conf.h sets it).
     static uint32_t lastMs = 0;
@@ -18320,6 +20128,7 @@ void loop() {
     // BLE link service: status lines, face upload, music updates, auto-off.
     // Runs every loop, also while the panel is dark.
     wb_service();
+    notif_service();   // refresh the open Notifications list after BLE lines
 
     // v1.2: push-to-talk.  Hold BOOT to open the mic, release to run what was
     // heard.  Runs before the swipe/PSU logic so a held button is never treated
@@ -18347,6 +20156,10 @@ void loop() {
         // normal launcher screens the original horizontal nav is untouched.
         if (g_xander_active) {
             xander_handle_swipe(ev);
+        } else if (g_notif_open) {
+            // v7.3: Notifications overlay.  Back gesture (right), up or down
+            // (when the swipe did not scroll the list) closes it.
+            if (ev == SWIPE_RIGHT || ev == SWIPE_UP || ev == SWIPE_DOWN) notif_close();
         } else if (g_ws_open) {
             // v2.13: the WiFi screen is modal.  Without this a swipe loaded the
             // launcher screen underneath it, leaving a detached panel that the
@@ -18357,23 +20170,56 @@ void loop() {
                 if (g_ws_view == 1) { g_ws_view = 0; g_ws_msg = ""; wifi_screen_render(); }
                 else wifi_screen_close();
             }
+        } else if (g_xset_scr) {
+            // v1.1.1: swipes inside Xander Settings stay in Xander Settings.
+            // Only the back gesture (swipe right) leaves, like the Back row.
+            // Up/down over the list scroll it; horizontal left is ignored.
+            if (ev == SWIPE_RIGHT) xset_leave();
+        } else if (g_dev_screen || g_wp_picker_screen) {
+            // v7.2: Settings sub-screens close on swipe; up goes to the clock.
+            if (ev == SWIPE_UP) {
+                g_dev_screen = nullptr; g_wp_picker_screen = nullptr;
+                settings_wp_grid = nullptr; g_xset_scr = nullptr;
+                current_screen = SCREEN_FACE;
+                lv_scr_load_anim(screens[SCREEN_FACE], LV_SCR_LOAD_ANIM_FADE_ON,
+                                 SCREEN_SWITCH_ANIM_MS, 0, true);
+            } else {
+                settings_sub_close();
+            }
         } else if (g_hint_modal) {
             // App switch hint prompt is modal: only its No / Yes buttons work.
         } else if (g_upd_modal) {
-            // The update centre is modal: its own buttons own every gesture.
+            // v7.2: swipe right/down steps back, then closes the update centre.
+            if (ev == SWIPE_RIGHT || ev == SWIPE_DOWN) {
+                if (g_upd_page_cur != 0) upd_show_page(0);
+                else upd_close_cb(nullptr);
+            }
         } else if (time_card_is_open()) {
             // The manual-clock card is modal: it owns every gesture.  Swiping
             // down is the second way out of it (Cancel is the first), which
             // keeps it consistent with how Xander is dismissed.
             if (ev == SWIPE_DOWN) time_card_close(true);
+        } else if (current_screen == SCREEN_FACE && ev == SWIPE_UP) {
+            // v1.0.10: the clock face owns its vertical swipes.  Swipe up
+            // opens Xander on the home conversation card (IDLE / THINKING /
+            // REPLY).  Checked before every other screen's rules so nothing
+            // can swallow it.  The manual clock card is NOT here; it stays
+            // one swipe up from the Battery screen.
+            xander_enter();
+        } else if (current_screen == SCREEN_FACE && ev == SWIPE_DOWN) {
+            // v7.3: no quick-settings shade exists, so swipe down on the
+            // clock face opens Notifications (Apps is one swipe left).
+            notif_open();
         } else if (current_screen == SCREEN_BATTERY && ev == SWIPE_UP) {
             time_card_open();
         } else if (current_screen == SCREEN_BATTERY && ev == SWIPE_DOWN) {
             // Swipe down on the Battery screen opens SOFTWARE UPDATE -- the
             // same panel as Settings > Update Now.  No WiFi until Check.
             upd_open();
-        } else if (current_screen == SCREEN_FACE && ev == SWIPE_UP) {
-            xander_enter();
+        } else if (current_screen == SCREEN_FACES && ev == SWIPE_UP) {
+            goto_screen(SCREEN_FACE);
+        } else if (current_screen == SCREEN_FACES && ev == SWIPE_DOWN) {
+            goto_screen(SCREEN_SETTINGS);
         } else if (ev == SWIPE_UP) {
             // v2.14.3: UP means "home" everywhere it is not already spoken for
             // (the face opens Xander, the battery screen opens the manual
@@ -18387,7 +20233,12 @@ void loop() {
             goto_screen(SCREEN_APPS);
         } else if (ev == SWIPE_LEFT || ev == SWIPE_RIGHT) {
             if (current_screen >= SCREEN_FACES) {
-                // Watch Faces opens only from Settings.  Do not cycle out of it.
+                // Watch Faces opens only from Settings.  v7.2: swipe back to it.
+                goto_screen(SCREEN_SETTINGS);
+            } else if (current_screen == SCREEN_SETTINGS) {
+                // v1.1.6: left = app list, right = battery card.
+                if (ev == SWIPE_LEFT)  goto_screen(SCREEN_APPS);
+                if (ev == SWIPE_RIGHT) goto_screen(SCREEN_BATTERY);
             } else if (current_screen == SCREEN_APPS && g_launcher_style == LS_COVERFLOW &&
                 g_cf_count > 1) {
                 if (ev == SWIPE_LEFT)  cf_goto(g_cf_index + 1, true);

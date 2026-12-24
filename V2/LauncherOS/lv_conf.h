@@ -184,25 +184,25 @@ void  lv_pool_free(void *ptr);
    WIDGET USAGE
  *==================*/
 #define LV_USE_ARC          1
-#define LV_USE_ANIMIMG      1
+#define LV_USE_ANIMIMG      0
 #define LV_USE_BAR          1
 #define LV_USE_BTN          1
 #define LV_USE_BTNMATRIX    1
 #define LV_USE_CANVAS       1
-#define LV_USE_CHECKBOX     1
+#define LV_USE_CHECKBOX     0
 #define LV_USE_DROPDOWN     1
 #define LV_USE_IMG          1
 #define LV_USE_LABEL        1
 #define LV_LABEL_TEXT_SELECTION 1
-#define LV_LABEL_LONG_TXT_HINT  1
+#define LV_LABEL_LONG_TXT_HINT  0
 #define LV_USE_LINE         1
-#define LV_USE_ROLLER       1
+#define LV_USE_ROLLER       0
 #define LV_ROLLER_INF_PAGES 7
 #define LV_USE_SLIDER       1
 #define LV_USE_SWITCH       1
 #define LV_USE_TEXTAREA     1
 #define LV_TEXTAREA_DEF_PWD_SHOW_TIME 1500
-#define LV_USE_TABLE        1
+#define LV_USE_TABLE        0
 
 /*==================
    EXTRA COMPONENTS
@@ -214,7 +214,7 @@ void  lv_pool_free(void *ptr);
 #define LV_USE_IMGBTN       0
 #define LV_USE_KEYBOARD     1
 #define LV_USE_LED          0
-#define LV_USE_LIST         1     /* <-- launcher uses this */
+#define LV_USE_LIST         0
 #define LV_USE_MENU         0
 #define LV_USE_METER        0
 #define LV_USE_MSGBOX       0
@@ -222,7 +222,7 @@ void  lv_pool_free(void *ptr);
 #define LV_USE_SPINBOX      0
 #define LV_USE_SPINNER      0
 #define LV_USE_TABVIEW      0
-#define LV_USE_TILEVIEW     1     /* <-- launcher uses this */
+#define LV_USE_TILEVIEW     0
 #define LV_USE_WIN          0
 
 /* Themes */
@@ -230,12 +230,12 @@ void  lv_pool_free(void *ptr);
 #define LV_THEME_DEFAULT_DARK 1
 #define LV_THEME_DEFAULT_GROW 1
 #define LV_THEME_DEFAULT_TRANSITION_TIME 80
-#define LV_USE_THEME_BASIC   1
+#define LV_USE_THEME_BASIC   0
 #define LV_USE_THEME_MONO    0
 
 /* Layouts */
 #define LV_USE_FLEX         1
-#define LV_USE_GRID         1
+#define LV_USE_GRID         0
 
 /* Filesystem / PNG / JPG / GIF / QR - all off (we don't need them) */
 #define LV_USE_FS_STDIO     0
